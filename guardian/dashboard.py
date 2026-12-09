@@ -86,7 +86,7 @@ class Dashboard:
         n=sum(bool(row[2]) for row in self.s.channels(uid))
         text=t(f'🛡️ Elle Guardian\nمركز حماية القنوات\n\nالقنوات النشطة: {n}\nاختر الخدمة التي تحتاجها.',f'🛡️ Elle Guardian\nChannel protection center\n\nActive channels: {n}\nChoose a service.')
         rows=[
-            [button(t('📢 قنواتي','📢 My channels'),'ui:channels'),button(t('➕ إضافة قناة','➕ Add channel'),'ui:link')],
+            [button(t('📢 قنواتي ومجموعاتي','📢 My chats'),'ui:channels'),button(t('➕ إضافة قناة أو مجموعة','➕ Add chat'),'ui:link')],
             [button(t('📘 دليل الاستخدام','📘 How to use'),'ui:guide'),button(t('🌐 اللغة','🌐 Language'),'ui:language')],
             [url(t('💬 الدعم الفني','💬 Support'),SUPPORT),url(t('💜 القناة الرسمية','💜 Official channel'),CHANNEL)]]
         if edit_mid is not None:
@@ -103,14 +103,14 @@ class Dashboard:
         t=lambda ar,en:self.tr(uid,ar,en)
         rows=[]
         for cid,title,active in self.s.channels(uid):
-            rows.append([button(('🟢 ' if active else '⏸ ') + title[:45],f'ui:channel:{cid}')])
-        rows.extend([[button(t('➕ إضافة قناة','➕ Add channel'),'ui:link')],[self.home_button(uid)]])
+            rows.append([button(('🟢 ' if active else '⏸ ')+('👥 ' if self.s.kind(cid) in ('group','supergroup') else '📢 ')+title[:40],f'ui:channel:{cid}')])
+        rows.extend([[button(t('➕ إضافة قناة أو مجموعة','➕ Add chat'),'ui:link')],[self.home_button(uid)]])
         self.send(uid,t('📢 قنواتك\nاختر قناة لإدارة الحماية.','📢 Your channels\nSelect a channel to manage protection.'),rows)
     def route_label(self,uid,cid):
         mode,target=self.s.notification_route(cid)
         t=lambda ar,en:self.tr(uid,ar,en)
         if mode=='private':return t('البوت فقط','Bot only')
-        dest=t('القناة','Channel') if target==cid else t('مجموعة النقاش','Discussion group')
+        dest=(t('المجموعة','Group') if self.s.kind(cid) in ('group','supergroup') else t('القناة','Channel')) if target==cid else t('مجموعة النقاش','Discussion group')
         return dest+t(' + البوت',' + Bot') if mode=='both' else dest+t(' فقط',' only')
     def saved(self,uid,cid,choice,rows=None):
         t=lambda ar,en:self.tr(uid,ar,en)
@@ -129,9 +129,9 @@ class Dashboard:
             [self.channel_button(uid,cid)]])
     def route_destination(self,uid,cid,mode):
         t=lambda ar,en:self.tr(uid,ar,en)
-        rows=[[button(t('📢 القناة المحمية','📢 Protected channel'),f'ui:dest:{cid}:{mode}:channel')]]
+        rows=[[button(t('👥 المجموعة المحمية','👥 Protected group') if self.s.kind(cid) in ('group','supergroup') else t('📢 القناة المحمية','📢 Protected channel'),f'ui:dest:{cid}:{mode}:channel')]]
         chat=self.a.call('getChat',chat_id=cid)
-        if chat.get('linked_chat_id'):
+        if self.s.kind(cid)=='channel' and chat.get('linked_chat_id'):
             rows.append([button(t('👥 مجموعة النقاش المرتبطة','👥 Linked discussion group'),f'ui:dest:{cid}:{mode}:group')])
         rows.append([button(t('↩️ رجوع','↩️ Back'),f'ui:notifications:{cid}')])
         self.send(uid,t('اختر مكان النشر. الرسائل العامة لن تتضمن أسماء الأعضاء أو أرقام حساباتهم أو أزرار الحظر.','Choose the posting destination. Public alerts omit member names, IDs and ban controls.'),rows)
@@ -176,7 +176,7 @@ class Dashboard:
         t=lambda ar,en:self.tr(uid,ar,en)
         self.inputs[uid]=(action,cid,time.time()+300)
         prompts={
-            'link':t('➕ إضافة قناة\n1. أضف البوت مشرفاً في القناة.\n2. أرسل @username أو رقم القناة -100… من حساب المالك.','➕ Add channel\n1. Add this bot as a channel admin.\n2. Send @username or -100… channel ID from the owner account.'),
+            'link':t('➕ إضافة قناة\n1. أضف البوت مشرفاً في القناة أو المجموعة.\n2. أرسل @username أو الرقم السالب للقناة أو المجموعة من حساب المالك.','➕ Add channel\n1. Add this bot as a channel or group admin.\n2. Send @username or the negative chat ID from the owner account.'),
             'allow':t('أرسل النطاق الذي تريد اعتماده، مثل example.com','Send a domain to allow, e.g. example.com'),
             'deny':t('أرسل النطاق الذي تريد إزالته، مثل example.com','Send a domain to remove, e.g. example.com')}
         self.send(uid,prompts[action],[[button(t('❌ إلغاء','❌ Cancel'),'ui:cancel')]])
@@ -392,10 +392,12 @@ class Dashboard:
         if action=='links':return self.links(uid,cid)
         if action in ('allow','deny'):return self.begin(uid,action,cid)
         if action=='posts':
+            if self.s.kind(cid)!='channel': return self.send(uid,t('تنبيهات المنشورات للقنوات فقط. للمجموعات تتوفر مراقبة الروابط والمشرفين والمغادرين.','Post alerts are channel-only. Groups support link, admin and departure monitoring.'),[[self.channel_button(uid,cid)]])
             r=self.s.channel(cid)
             return self.send(uid,t('📝 تنبيهات المنشورات الجديدة والمعدلة.','📝 New and edited post alerts.'),[[button(t('🔕 إيقاف','🔕 Turn off') if r[5] else t('🔔 تفعيل','🔔 Turn on'),f'ui:toggle:{cid}:posts')],[self.channel_button(uid,cid)]])
         if action=='toggle' and len(parts)==4 and parts[3] in ('links','posts'):
             key=parts[3]
+            if key=='posts' and self.s.kind(cid)!='channel':return self.channel(uid,cid)
             r=self.s.channel(cid)
             on=not r[4 if key=='links' else 5]
             if on and not self.g.subscribed(uid):return self.subscription(uid)
