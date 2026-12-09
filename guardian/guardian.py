@@ -69,6 +69,7 @@ class API:
 
 
 ADMIN={'creator','administrator'}
+SUPPORTED_CHATS={'channel','supergroup','group'}
 RIGHTS=('can_change_info','can_delete_messages','can_edit_messages','can_post_messages','can_promote_members','can_invite_users','can_restrict_members','can_manage_chat','can_post_stories','can_edit_stories','can_delete_stories','is_anonymous')
 def admin_signature(member):
     return (member.get('status'),tuple(k for k in RIGHTS if member.get(k) is True))
@@ -151,6 +152,11 @@ class Store:
         with self.db: self.db.execute('UPDATE departures SET state=? WHERE cid=? AND uid=?',(state,cid,uid))
     def pending_departures(self,cid):
         return self.db.execute("SELECT uid,event_at FROM departures WHERE cid=? AND state='pending' AND event_at>=? ORDER BY event_at DESC LIMIT 25",(cid,int(time.time())-86400)).fetchall()
+    def set_setting_kind(self,cid,kind):
+        with self.db: self.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)',(f'kind:{cid}',kind))
+    def kind(self,cid):
+        r=self.db.execute('SELECT value FROM settings WHERE key=?',(f'kind:{cid}',)).fetchone()
+        return r[0] if r else 'channel'
     def notification_route(self,cid):
         return self.db.execute('SELECT mode,target FROM notification_routes WHERE cid=?',(cid,)).fetchone() or ('private',None)
     def set_notification_route(self,cid,mode,target=None):
@@ -188,7 +194,8 @@ class Guardian:
         if not self.authorized(cid,uid): return False
         if target==cid:
             p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
-            return p.get('status')=='administrator' and p.get('can_post_messages') is True
+            ch=self.api.call('getChat',chat_id=cid)
+            return p.get('status')=='administrator' and (ch.get('type') in ('group','supergroup') or (ch.get('type')=='channel' and p.get('can_post_messages') is True))
         ch=self.api.call('getChat',chat_id=cid)
         if ch.get('linked_chat_id')!=target: return False
         group=self.api.call('getChat',chat_id=target)
@@ -262,7 +269,7 @@ class Guardian:
         stamp=e.get('date',0)
         if not isinstance(target,int) or target<=0 or target in (owner,self.bot_id) or user.get('is_bot'): return
         # Voluntary departure only; ignore kicks, admin removals and membership changes.
-        if old.get('status')!='member' or new.get('status')!='left' or e.get('from',{}).get('id')!=target: return
+        if not (old.get('status')=='member' or (old.get('status')=='restricted' and old.get('is_member') is True)) or new.get('status')!='left' or e.get('from',{}).get('id')!=target: return
         mode,since=self.store.leaver_mode(cid)
         if mode=='off' or stamp<since or not 0<=time.time()-stamp<=300: return
         if not self.authorized(cid,owner) or not self.subscribed(owner): return
@@ -321,7 +328,7 @@ class Guardian:
         if 'callback_query' in u: return self.handle_callback(u['callback_query'])
         if 'my_chat_member' in u:
             e=u['my_chat_member']; ch=e['chat']
-            if ch.get('type')!='channel': return
+            if ch.get('type') not in SUPPORTED_CHATS: return
             r=self.store.channel(ch['id'])
             if not r or not r[3]: return
             old,new=e['old_chat_member'],e['new_chat_member']
@@ -334,11 +341,11 @@ class Guardian:
             return
         if 'chat_member' in u:
             e=u['chat_member']; ch=e['chat']
-            if ch.get('type')!='channel': return
+            if ch.get('type') not in SUPPORTED_CHATS: return
             old,new=e['old_chat_member'],e['new_chat_member']
             r=self.store.channel(ch['id'])
             target=new.get('user',{}).get('id')
-            if r and r[3] and target and new.get('status') in ('member','administrator','creator'):
+            if r and r[3] and target and (new.get('status') in ('member','administrator','creator') or (new.get('status')=='restricted' and new.get('is_member') is True)):
                 d=self.store.departure(ch['id'],target)
                 if d and d[1]=='pending' and e.get('date',0)>=d[0]:
                     self.store.departure_state(ch['id'],target,'rejoined')
@@ -352,12 +359,16 @@ class Guardian:
                 t=lambda ar,en:self.ui.tr(r[1],ar,en)
                 self.notify(r,t(f'⚠️ تغيّر إداري\nالحساب: {name}\nراجع تدقيق المشرفين لمعرفة التفاصيل.',f'⚠️ Administrator change\nAccount: {name}\nOpen Admin audit for details.'),t('⚠️ تم رصد تغيير في إدارة القناة.','⚠️ An administrator change was detected.'))
             return
-        for key in ('channel_post','edited_channel_post'):
+        for key in ('channel_post','edited_channel_post','message','edited_message'):
             if key not in u: continue
-            msg=u[key]; r=self.store.channel(msg['chat']['id'])
+            msg=u[key]; group=msg['chat'].get('type') in ('group','supergroup')
+            if key in ('message','edited_message') and not group: continue
+            r=self.store.channel(msg['chat']['id'])
             if not r or not r[3]: return
+            if group and (msg.get('from',{}).get('is_bot') or msg.get('sender_chat',{}).get('id')==msg['chat']['id']): return
             unknown=unapproved(post_domains(msg),self.store.domains(r[0])) if r[4] else []
-            if unknown or r[5]:
+            # In groups, only link alerts; ordinary conversation is never broadcast as activity.
+            if unknown or (r[5] and not group):
                 event='تعديل منشور | Post edited' if key.startswith('edited') else 'منشور جديد | New post'
                 notice=f'{event}\nMessage ID: {msg["message_id"]}'
                 if unknown: notice+='\n⚠️ نطاقات غير معتمدة (ليست حكماً بأنها ضارة) | Unapproved domains (not proof of harm):\n'+', '.join(unknown)
@@ -403,15 +414,16 @@ class Guardian:
                 return self.ui.channels(uid)
             if cmd=='/link' and len(parts)==2:
                 ref=parts[1]
-                if not re.fullmatch(r'@[A-Za-z0-9_]{4,32}|-100\d{5,16}',ref): raise ValueError()
+                if not re.fullmatch(r'@[A-Za-z0-9_]{4,32}|-\d{5,19}',ref): raise ValueError()
                 chat=self.api.call('getChat',chat_id=int(ref) if ref.startswith('-') else ref)
                 cid=chat['id']
-                if chat.get('type')!='channel' or not self.bot_admin(cid) or not self.owner(cid,uid):
+                if chat.get('type') not in SUPPORTED_CHATS or not self.bot_admin(cid) or not self.owner(cid,uid):
                     self.api.send(uid,'يلزم أن تكون مالك القناة والبوت مشرفاً | Channel owner and bot admin required.')
                     return
                 if len(self.store.channels(uid))>=10 and not self.store.channel(cid): raise ValueError()
-                self.store.register(cid,uid,chat.get('title','Channel'))
-                self.api.send(uid,f'✅ تم الربط | Linked: {cid}\nAdmin alerts on. Post and link alerts are opt-in.\n/audit {cid}')
+                self.store.register(cid,uid,chat.get('title','Chat'))
+                self.store.set_setting_kind(cid,chat['type'])
+                self.api.send(uid,f'✅ تم الربط | Linked: {cid}\nAdmin alerts on. Link alerts are opt-in. Post alerts apply to channels.\n/audit {cid}')
                 return
             if cmd=='/unlink' and len(parts)==2:
                 cid=int(parts[1]); r=self.store.channel(cid)
@@ -504,10 +516,10 @@ def main():
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.4 notification routing started: @%s',me['username'])
+    logging.info('Elle Guardian V1.5 channel and group protection started: @%s',me['username'])
     while True:
         try:
-            for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
+            for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','edited_message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
                 try: bot.handle(u)
                 except Exception as exc: logging.warning('Event failed: %s',type(exc).__name__)
                 store.save_offset(u['update_id']+1)
