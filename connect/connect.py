@@ -70,6 +70,41 @@ class Store:
     def save_offset(self,offset):
         with self.db: self.db.execute("INSERT OR REPLACE INTO config VALUES('offset',?)",(str(offset),))
 
+class BucketStorage:
+    """Private single-writer SQLite snapshots; no message content is stored."""
+    KEY='elle-connect/v1/connect.sqlite3'
+    def __init__(self):
+        import boto3
+        from botocore.config import Config
+        self.bucket=os.environ['CONNECT_S3_BUCKET']
+        self.client=boto3.client('s3',endpoint_url=os.environ['CONNECT_S3_ENDPOINT'],
+            region_name=os.getenv('CONNECT_S3_REGION','auto'),
+            config=Config(s3={'addressing_style':('virtual' if os.getenv('CONNECT_S3_STYLE','virtual-host')=='virtual-host' else 'path')},
+                connect_timeout=8,read_timeout=15,retries={'max_attempts':2}))
+    def restore(self,path):
+        from botocore.exceptions import ClientError
+        tmp=path.with_suffix('.restore')
+        try:
+            self.client.download_file(self.bucket,self.KEY,str(tmp))
+        except ClientError as exc:
+            if exc.response.get('Error',{}).get('Code') in ('404','NoSuchKey','NotFound'):
+                if path.exists():
+                    raise RuntimeError('Unexpected local database with missing remote snapshot')
+                return
+            raise
+        with sqlite3.connect(tmp) as check:
+            if check.execute('PRAGMA quick_check').fetchone()[0]!='ok':
+                raise RuntimeError('Invalid database snapshot')
+        tmp.replace(path)
+    def save(self,store,path):
+        tmp=path.with_suffix('.snapshot')
+        try:
+            with sqlite3.connect(tmp) as dest:
+                store.db.backup(dest)
+            self.client.upload_file(str(tmp),self.bucket,self.KEY)
+        finally:
+            tmp.unlink(missing_ok=True)
+
 class APIError(Exception):
     pass
 
@@ -200,7 +235,15 @@ def main():
     if not token or owner<=0: raise SystemExit('Configure CONNECT_BOT_TOKEN and OWNER_ID')
     path=Path(os.getenv('DATA_DIR','/data'))
     path.mkdir(parents=True,exist_ok=True)
-    store=Store(path/'connect.sqlite3')
+    dbpath=path/'connect.sqlite3'
+    storage=None
+    if os.getenv('CONNECT_S3_BUCKET'):
+        storage=BucketStorage()
+        storage.restore(dbpath)
+    elif os.getenv('REQUIRE_BUCKET','0')=='1':
+        raise SystemExit('Configure persistent bucket before starting')
+    store=Store(dbpath)
+    if storage: storage.save(store,dbpath)
     api=API(token)
     me=api.call('getMe')
     if not me.get('is_bot') or me.get('username','').lower()!='elleconnectbot':
@@ -215,6 +258,14 @@ def main():
                 try: desk.handle(update)
                 except Exception as e: logging.warning('Update failed: %s',type(e).__name__)
                 store.save_offset(update['update_id']+1)
+                if storage:
+                    while True:
+                        try:
+                            storage.save(store,dbpath)
+                            break
+                        except Exception as exc:
+                            logging.warning('Snapshot unavailable (%s); polling paused',type(exc).__name__)
+                            time.sleep(15)
         except APIError:
             logging.warning('Polling unavailable; retrying')
             time.sleep(5)
