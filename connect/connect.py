@@ -121,10 +121,14 @@ class Desk:
         row=self.store.user(uid)
         if row and row[1]: return
         if cmd in ('/start','/help','/new'):
+            if cmd=='/new':
+                self.store.close_user(uid)
+                self.store.choose(uid,None)
             self.api.send(uid,NOTICE,reply_markup=MENU)
             return
         if cmd=='/cancel':
             self.store.close_user(uid)
+            self.store.choose(uid,None)
             self.api.send(uid,'تم إغلاق الطلب | Ticket closed.')
             return
         if cmd.startswith('/'):
@@ -133,7 +137,9 @@ class Desk:
         if not row or not row[0]:
             self.api.send(uid,NOTICE,reply_markup=MENU)
             return
-        if not self.store.rate(uid,time.time()): return
+        if not self.store.rate(uid,time.time()):
+            self.api.send(uid,'انتظر 3 ثوانٍ بين الرسائل | Please wait 3 seconds between messages.')
+            return
         if not any(k in msg for k in ('text','photo','video','document','audio','voice','animation','video_note','sticker')):
             self.api.send(uid,'نوع الرسالة غير مدعوم | Unsupported message type.')
             return
@@ -167,6 +173,7 @@ class Desk:
                 self.api.send(self.owner,'Ticket not open.')
                 return
             self.store.close(row[0])
+            self.store.choose(row[1],None)
             try: self.api.send(row[1],f'Ticket #{row[0]} closed | تم إغلاق الطلب.')
             except APIError: pass
             self.api.send(self.owner,'Closed.')
@@ -181,6 +188,7 @@ class Desk:
         if not user or user[1]: return
         try:
             self.api.copy(row[1],self.owner,msg['message_id'])
+            self.store.route(msg['message_id'],row[0])
             self.api.send(self.owner,f'✅ Delivered | Ticket #{row[0]}')
         except APIError:
             self.api.send(self.owner,'Delivery failed. The user may have blocked the bot.')
