@@ -9,6 +9,7 @@ import urllib.request
 import urllib.error
 from pathlib import Path
 from urllib.parse import urlsplit
+from dashboard import Dashboard
 
 class BucketStorage:
     """Private single-writer SQLite snapshots; no message content is stored."""
@@ -156,6 +157,7 @@ class Store:
 class Guardian:
     def __init__(self,api,store,bot_id):
         self.api,self.store,self.bot_id=api,store,bot_id
+        self.ui=Dashboard(self)
     def owner(self,cid,uid):
         return self.api.call('getChatMember',chat_id=cid,user_id=uid).get('status')=='creator'
     def bot_admin(self,cid):
@@ -220,6 +222,11 @@ class Guardian:
         chat=cb.get('message',{}).get('chat',{})
         if chat.get('type')!='private' or chat.get('id')!=uid: return
         data=cb.get('data','')
+        if data.startswith('ui:'):
+            try: return self.ui.callback(cb)
+            except (ValueError,APIError):
+                self.ui.send(uid,self.ui.tr(uid,'تعذر تنفيذ الطلب. حاول مرة أخرى من القائمة.','Unable to complete the request. Try again from the menu.'),[[self.ui.home_button(uid)]])
+                return
         try:
             action,cid,target,stamp=data.split(':')
             cid,target,stamp=map(int,(cid,target,stamp))
@@ -285,19 +292,23 @@ class Guardian:
         if msg.get('chat',{}).get('type')!='private': return
         uid=msg.get('from',{}).get('id')
         if not uid or msg['chat']['id']!=uid: return
+        if self.ui.input(msg): return
         parts=msg.get('text','').strip().split()
         if not parts: return
         cmd=parts[0].split('@')[0].lower()
         try:
-            if cmd in ('/start','/help'):
+            if cmd in ('/start','/menu','/help'):
+                return self.ui.home(uid)
+            if cmd=='/language':
+                return self.ui.language(uid)
+            if cmd=='/commands':
                 self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\n/leavers CHANNEL_ID off|manual|auto\n/leavers CHANNEL_ID auto confirm (permanent bans)\n/leaverlist CHANNEL_ID\n/unban CHANNEL_ID USER_ID\nحظر المغادرين اختياري ومعطل افتراضياً | Leaver bans off by default.\nSecurity monitoring is not an account takeover guarantee.\n/support — الدعم الفني | Support',reply_markup={'inline_keyboard':[[{'text':'💬 الدعم الفني | Contact support','url':'https://t.me/ElleConnectBot'}]]})
                 return
             if cmd=='/support':
                 self.api.send(uid,'💬 Elle Connect | الدعم الفني الرسمي',reply_markup={'inline_keyboard':[[{'text':'تواصل معنا | Contact us','url':'https://t.me/ElleConnectBot'}]]})
                 return
             if cmd=='/channels':
-                self.api.send(uid,'\n'.join(f'{cid}: {title} ({"active" if active else "paused"})' for cid,title,active in self.store.channels(uid)) or 'لا قنوات | No channels')
-                return
+                return self.ui.channels(uid)
             if cmd=='/link' and len(parts)==2:
                 ref=parts[1]
                 if not re.fullmatch(r'@[A-Za-z0-9_]{4,32}|-100\d{5,16}',ref): raise ValueError()
@@ -394,8 +405,11 @@ def main():
     me=api.call('getMe')
     if not me.get('is_bot') or me.get('username','').lower()!=os.getenv('GUARDIAN_USERNAME','ElleGuardianBot').lower(): raise SystemExit('Wrong bot token')
     api.call('deleteWebhook',drop_pending_updates=False)
+    try:
+        api.call('setMyCommands',commands=[{'command':'start','description':'Main menu | القائمة الرئيسية'},{'command':'channels','description':'My channels | قنواتي'},{'command':'language','description':'Language | اللغة'},{'command':'support','description':'Support | الدعم الفني'},{'command':'commands','description':'Advanced commands | الأوامر المتقدمة'}])
+    except APIError: logging.warning('Command menu setup failed')
     bot=Guardian(api,store,me['id'])
-    logging.info('Elle Guardian started: @%s',me['username'])
+    logging.info('Elle Guardian V1.1 dashboard started: @%s',me['username'])
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
