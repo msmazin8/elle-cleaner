@@ -112,6 +112,7 @@ class Cleaner:
         self.required_peer=None
         self.membership_ready=False
         self.publishing=False
+        self.link_input={}
 
     def allowed(self,uid):
         return uid==self.owner or (self.public and not self.store.blocked(uid))
@@ -220,8 +221,8 @@ class Cleaner:
             raise ValueError('Use /add @channel or /add -100… (cached private channel)')
         target=int(ref) if ref.startswith('-') else ref
         entity=await self.client.get_entity(target)
-        if not isinstance(entity,types.Channel) or not entity.broadcast:
-            raise ValueError('Broadcast channels only')
+        if not isinstance(entity,types.Channel) or not (entity.broadcast or entity.megagroup) or getattr(entity,'gigagroup',False):
+            raise ValueError(self.tr(uid,'يدعم البوت القنوات والمجموعات الفائقة (Supergroups). المجموعات القديمة غير مدعومة.','Supports broadcast channels and supergroups; legacy basic groups are unsupported.'))
         peer=utils.get_input_peer(entity)
         cid=utils.get_peer_id(entity)
         if self.required_peer and cid==utils.get_peer_id(self.required_peer):
@@ -231,7 +232,9 @@ class Cleaner:
             raise ValueError('10 channels per user in beta')
         self.store.add(uid,cid,peer)
         self.pending.pop(uid,None)
-        await self.send(uid,f'✅ Channel selected / تم اختيار القناة: {cid}\n/scan')
+        name=getattr(entity,'title',str(cid))
+        kind=self.tr(uid,'مجموعة','Group') if entity.megagroup else self.tr(uid,'قناة','Channel')
+        await self.send(uid,self.tr(uid,f'✅ تم الربط والتحقق بنجاح\n{kind}: {name}',f'✅ Linked and verified\n{kind}: {name}'),buttons=[[Button.inline(self.tr(uid,'🔎 بدء الفحص','🔎 Scan'),data='menu:scan')],[Button.inline(self.tr(uid,'📋 حساباتي المرتبطة','📋 My chats'),data='menu:chats')]])
 
     def prune(self):
         now=monotonic()
@@ -242,11 +245,25 @@ class Cleaner:
 
     async def language_menu(self,uid):
         await self.send(uid,'اختر اللغة / Choose language',buttons=[[Button.inline('العربية',data='lang:ar'),Button.inline('English',data='lang:en')]])
+    async def link_menu(self,uid,kind):
+        self.link_input[uid]=(kind,monotonic()+300)
+        await self.send(uid,self.tr(uid,'أضف البوت مشرفاً مع صلاحية الحظر، ثم أرسل @username أو رقم -100… للقناة أو المجموعة الفائقة.','Add the bot as an admin with ban permission, then send the @username or -100… ID of the channel or supergroup.'),buttons=[[Button.inline(self.tr(uid,'إلغاء','Cancel'),data='menu:cancel_link')]])
+    async def chats_menu(self,uid):
+        rows=[]
+        for cid in self.store.list(uid):
+            label=str(cid)
+            try:
+                ent=await self.client.get_entity(cid)
+                label=('👥 ' if getattr(ent,'megagroup',False) else '📢 ')+getattr(ent,'title',label)
+            except Exception: pass
+            rows.append([Button.inline(label[:45],data=f'menu:use:{cid}')])
+        rows.append([Button.inline(self.tr(uid,'➕ ربط قناة','➕ Add channel'),data='menu:add:channel'),Button.inline(self.tr(uid,'➕ ربط مجموعة','➕ Add group'),data='menu:add:group')])
+        await self.send(uid,self.tr(uid,'📋 اختر قناة أو مجموعة مرتبطة','📋 Select a linked channel or group'),buttons=rows)
     async def help(self,uid):
         await self.send(uid,self.tr(uid,
-            '🛡️ Elle Cleaner V2\n/add @channel إضافة قناة\n/channels قنواتك\n/use -100… اختيار قناة\n/remove -100… إلغاء الربط\n/scan اختر النطاق\n/scan 501-1000 نطاق مخصص\n/review مراجعة\n/cancel إلغاء\n/status الحالة\n/language اللغة\n/daily on أو off للفحص اليومي الاختياري للقناة المحددة',
-            '🛡️ Elle Cleaner V2\n/add @channel link a channel\n/channels your channels\n/use -100… select a channel\n/remove -100… unlink\n/scan choose a range\n/scan 501-1000 custom range\n/review inspect candidates\n/cancel cancel approval\n/status status\n/language language\n/daily on or off for optional daily scan of selected channel'),
-            buttons=[[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang'),Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')],[Button.url('Elle Bots',self.join_url)]])
+            '🛡️ Elle Cleaner V2.2\n/add @channel إضافة قناة أو مجموعة\n/channels قنواتك ومجموعاتك\n/use -100… اختيار قناة\n/remove -100… إلغاء الربط\n/scan اختر النطاق\n/scan 501-1000 نطاق مخصص\n/review مراجعة\n/cancel إلغاء\n/status الحالة\n/language اللغة\n/daily on أو off للفحص اليومي الاختياري للقناة المحددة',
+            '🛡️ Elle Cleaner V2.2\n/add @channel link a channel or supergroup\n/channels your chats\n/use -100… select a channel\n/remove -100… unlink\n/scan choose a range\n/scan 501-1000 custom range\n/review inspect candidates\n/cancel cancel approval\n/status status\n/language language\n/daily on or off for optional daily scan of selected channel'),
+            buttons=[[Button.inline(self.tr(uid,'➕ إضافة قناة','➕ Add channel'),data='menu:add:channel'),Button.inline(self.tr(uid,'➕ إضافة مجموعة','➕ Add group'),data='menu:add:group')],[Button.inline(self.tr(uid,'📋 قنواتي ومجموعاتي','📋 My chats'),data='menu:chats'),Button.inline(self.tr(uid,'🔎 فحص','🔎 Scan'),data='menu:scan')],[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang'),Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')],[Button.url('💬 '+self.tr(uid,'الدعم الفني','Support'),'https://t.me/ElleConnectBot'),Button.url('Elle Bots',self.join_url)]])
     async def daily_loop(self):
         tz=timezone(timedelta(hours=3))
         while True:
@@ -381,6 +398,18 @@ class Cleaner:
                 return
             parts=(event.raw_text or '').strip().split(maxsplit=1)
             if not parts: return
+            if uid in self.link_input:
+                kind,expiry=self.link_input.pop(uid)
+                raw=(event.raw_text or '').strip()
+                if not raw.startswith('/'):
+                    if monotonic()>expiry: return await self.send(uid,self.tr(uid,'انتهت مهلة الربط، اختر إضافة مجدداً.','Link request expired; choose Add again.'))
+                    if self.lock.locked(): return await self.send(uid,'Busy / حاول لاحقاً')
+                    async with self.lock:
+                        try:
+                            if await self.gate(uid): await self.add(uid,raw)
+                        except Exception as exc:
+                            await self.send(uid,str(exc) if isinstance(exc,(ValueError,PermissionError)) else self.tr(uid,'تعذر الربط، تحقق من الصلاحيات والمعرّف.','Link failed; check permissions and chat ID.'))
+                    return
             cmd=parts[0].split('@')[0].lower(); arg=parts[1].strip() if len(parts)>1 else ''
             if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily','/guide','/setguide','/publishguide'): return
             if self.lock.locked(): return await self.send(uid,'Busy / عملية جارية، حاول لاحقاً')
@@ -434,7 +463,7 @@ class Cleaner:
                         self.store.block(target,cmd=='/block')
                         self.pending.pop(target,None)
                         await self.send(uid,'Updated / تم التحديث')
-                    elif cmd=='/channels': await self.send(uid,'Your linked channels / قنواتك:\n'+'\n'.join(map(str,self.store.list(uid))))
+                    elif cmd=='/channels': await self.chats_menu(uid)
                     elif cmd=='/use':
                         if not self.store.select(uid,int(arg)): raise ValueError('Channel not linked')
                         self.pending.pop(uid,None); await self.send(uid,'Selected / تم الاختيار')
@@ -475,6 +504,8 @@ class Cleaner:
                     if data=='join:check':
                         await event.answer()
                         if await self.gate(uid):
+                            try: await event.edit(self.tr(uid,'✅ تم التحقق من الاشتراك بنجاح.','✅ Subscription verified successfully.'),buttons=None)
+                            except Exception: pass
                             if not self.store.onboarded(uid): await self.language_menu(uid)
                             else: await self.help(uid)
                         return
@@ -493,6 +524,33 @@ class Cleaner:
                         return
                     if not data.startswith('no:') and not await self.gate(uid):
                         await event.answer('Membership required')
+                        return
+                    if data=='menu:cancel_link':
+                        self.link_input.pop(uid,None)
+                        await event.answer('✓')
+                        await self.help(uid)
+                        return
+                    if data in ('menu:add:channel','menu:add:group'):
+                        await event.answer()
+                        await self.link_menu(uid,data.rsplit(':',1)[1])
+                        return
+                    if data=='menu:chats':
+                        await event.answer()
+                        await self.chats_menu(uid)
+                        return
+                    if data.startswith('menu:use:'):
+                        cid=int(data.rsplit(':',1)[1])
+                        if cid not in self.store.list(uid): raise ValueError('Chat not linked')
+                        self.store.select(uid,cid)
+                        self.pending.pop(uid,None)
+                        _,ch=self.store.active(uid)
+                        await self.authorize(uid,ch)
+                        await event.answer('✓')
+                        await self.send(uid,self.tr(uid,'✅ تم الاختيار والتحقق بنجاح','✅ Selected and verified'),buttons=[[Button.inline(self.tr(uid,'🔎 فحص','🔎 Scan'),data='menu:scan')]])
+                        return
+                    if data=='menu:scan':
+                        await event.answer()
+                        await self.scan_menu(uid)
                         return
                     if data.startswith('scan:'):
                         _,cid,bounds=data.split(':',2)
@@ -513,7 +571,7 @@ class Cleaner:
                 except Exception as exc:
                     self.pending.pop(uid,None)
                     await self.send(uid,f'Not completed / لم يكتمل: {type(exc).__name__}')
-        log.info('Elle Cleaner V2 started; public=%s bans=%s',self.public,self.allow_bans)
+        log.info('Elle Cleaner V2.2 channels and supergroups started; public=%s bans=%s',self.public,self.allow_bans)
         task=asyncio.create_task(self.daily_loop())
         try:
             await self.client.run_until_disconnected()
