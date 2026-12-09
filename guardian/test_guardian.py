@@ -269,3 +269,28 @@ class NotificationRouteTests(DashboardTests):
         self.s.mode(self.cid,'posts',True)
         self.g.handle({'channel_post':{'chat':{'id':self.cid},'message_id':5,'text':'🛡️ Elle Guardian\n\nTest'}})
         self.a.send.assert_not_called()
+
+
+class GroupSupportTests(NotificationRouteTests):
+    def test_group_leaver(self):
+        self.mode('auto')
+        self.s.set_setting_kind(self.cid,'supergroup')
+        event=self.event()
+        event['chat_member']['chat']['type']='supergroup'
+        self.g.handle(event)
+        self.assertEqual(len(self.calls('banChatMember')),1)
+    def test_group_link_alert(self):
+        self.s.set_setting_kind(self.cid,'supergroup')
+        self.s.mode(self.cid,'links',True)
+        self.g.handle({'message':{'chat':{'id':self.cid,'type':'supergroup'},'message_id':5,'text':'https://example.com','entities':[{'type':'url','offset':0,'length':19}],'from':{'id':2,'is_bot':False}}})
+        self.a.send.assert_called_once()
+    def test_group_chat_not_post_alert(self):
+        self.s.set_setting_kind(self.cid,'supergroup')
+        self.s.mode(self.cid,'posts',True)
+        self.g.handle({'message':{'chat':{'id':self.cid,'type':'supergroup'},'message_id':5,'text':'hello','from':{'id':2,'is_bot':False}}})
+        self.a.send.assert_not_called()
+    def test_group_public_destination(self):
+        self.s.set_setting_kind(self.cid,'supergroup')
+        old=self.a.call.side_effect
+        self.a.call.side_effect=lambda method,**kw: {'type':'supergroup'} if method=='getChat' else old(method,**kw)
+        self.assertTrue(self.g.public_target(self.cid,1,self.cid))
