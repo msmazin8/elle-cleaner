@@ -216,13 +216,15 @@ class Cleaner:
         if not isinstance(b,types.ChannelParticipantAdmin) or not getattr(b.admin_rights,'ban_users',False):
             raise PermissionError('Bot needs admin ban permission / امنح البوت إذن الحظر')
 
-    async def add(self,uid,ref):
+    async def add(self,uid,ref,kind=None):
         if not re.fullmatch(r'@[A-Za-z0-9_]{4,32}|-100\d{5,16}',ref):
             raise ValueError('Use /add @channel or /add -100… (cached private channel)')
         target=int(ref) if ref.startswith('-') else ref
         entity=await self.client.get_entity(target)
         if not isinstance(entity,types.Channel) or not (entity.broadcast or entity.megagroup) or getattr(entity,'gigagroup',False):
             raise ValueError(self.tr(uid,'يدعم البوت القنوات والمجموعات الفائقة (Supergroups). المجموعات القديمة غير مدعومة.','Supports broadcast channels and supergroups; legacy basic groups are unsupported.'))
+        if (kind=='group' and not entity.megagroup) or (kind=='channel' and not entity.broadcast):
+            raise ValueError(self.tr(uid,'نوع المحادثة لا يطابق الاختيار.','Chat type does not match your selection.'))
         peer=utils.get_input_peer(entity)
         cid=utils.get_peer_id(entity)
         if self.required_peer and cid==utils.get_peer_id(self.required_peer):
@@ -261,8 +263,8 @@ class Cleaner:
         await self.send(uid,self.tr(uid,'📋 اختر قناة أو مجموعة مرتبطة','📋 Select a linked channel or group'),buttons=rows)
     async def help(self,uid):
         await self.send(uid,self.tr(uid,
-            '🛡️ Elle Cleaner V2.2\n/add @channel إضافة قناة أو مجموعة\n/channels قنواتك ومجموعاتك\n/use -100… اختيار قناة\n/remove -100… إلغاء الربط\n/scan اختر النطاق\n/scan 501-1000 نطاق مخصص\n/review مراجعة\n/cancel إلغاء\n/status الحالة\n/language اللغة\n/daily on أو off للفحص اليومي الاختياري للقناة المحددة',
-            '🛡️ Elle Cleaner V2.2\n/add @channel link a channel or supergroup\n/channels your chats\n/use -100… select a channel\n/remove -100… unlink\n/scan choose a range\n/scan 501-1000 custom range\n/review inspect candidates\n/cancel cancel approval\n/status status\n/language language\n/daily on or off for optional daily scan of selected channel'),
+            '🧹 Elle Cleaner V2.2\nمركز تنظيف القنوات والمجموعات الفائقة\n\nاختر محادثة ثم ابدأ الفحص. لا يتم الحظر إلا بعد موافقتك.\nللنطاق المخصص: /scan 501-1000\nللمراجعة: /review',
+            '🧹 Elle Cleaner V2.2\nChannel and supergroup cleaning center\n\nSelect a chat and start scanning. Bans require your confirmation.\nCustom range: /scan 501-1000\nReview: /review'),
             buttons=[[Button.inline(self.tr(uid,'➕ إضافة قناة','➕ Add channel'),data='menu:add:channel'),Button.inline(self.tr(uid,'➕ إضافة مجموعة','➕ Add group'),data='menu:add:group')],[Button.inline(self.tr(uid,'📋 قنواتي ومجموعاتي','📋 My chats'),data='menu:chats'),Button.inline(self.tr(uid,'🔎 فحص','🔎 Scan'),data='menu:scan')],[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang'),Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')],[Button.url('💬 '+self.tr(uid,'الدعم الفني','Support'),'https://t.me/ElleConnectBot'),Button.url('Elle Bots',self.join_url)]])
     async def daily_loop(self):
         tz=timezone(timedelta(hours=3))
@@ -406,7 +408,7 @@ class Cleaner:
                     if self.lock.locked(): return await self.send(uid,'Busy / حاول لاحقاً')
                     async with self.lock:
                         try:
-                            if await self.gate(uid): await self.add(uid,raw)
+                            if await self.gate(uid): await self.add(uid,raw,kind)
                         except Exception as exc:
                             await self.send(uid,str(exc) if isinstance(exc,(ValueError,PermissionError)) else self.tr(uid,'تعذر الربط، تحقق من الصلاحيات والمعرّف.','Link failed; check permissions and chat ID.'))
                     return
