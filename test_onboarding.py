@@ -46,3 +46,40 @@ class OnboardingTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(s.onboarded(2))
             self.assertEqual(s.setting('guide_ids'),'5,6')
             s.db.close()
+
+
+class ChatLinkTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from unittest.mock import Mock
+        self.bot=Cleaner.__new__(Cleaner)
+        self.bot.client=AsyncMock()
+        self.bot.store=Mock()
+        self.bot.store.language.return_value='en'
+        self.bot.store.list.return_value=[]
+        self.bot.required_peer=None
+        self.bot.pending={}
+        self.bot.authorize=AsyncMock()
+        self.bot.send=AsyncMock()
+    def chat(self,group):
+        from datetime import datetime,timezone
+        return types.Channel(id=1234567,title='Example',photo=types.ChatPhotoEmpty(),date=datetime.now(timezone.utc),access_hash=123,broadcast=not group,megagroup=group)
+    async def test_link_supergroup(self):
+        self.bot.client.get_entity.return_value=self.chat(True)
+        await self.bot.add(2,'@example','group')
+        self.bot.authorize.assert_awaited_once()
+        self.bot.store.add.assert_called_once()
+    async def test_link_channel(self):
+        self.bot.client.get_entity.return_value=self.chat(False)
+        await self.bot.add(2,'@example','channel')
+        self.bot.store.add.assert_called_once()
+    async def test_wrong_kind_rejected(self):
+        self.bot.client.get_entity.return_value=self.chat(False)
+        with self.assertRaises(ValueError):
+            await self.bot.add(2,'@example','group')
+        self.bot.store.add.assert_not_called()
+    async def test_admin_check_required(self):
+        self.bot.client.get_entity.return_value=self.chat(True)
+        self.bot.authorize.side_effect=PermissionError()
+        with self.assertRaises(PermissionError):
+            await self.bot.add(2,'@example','group')
+        self.bot.store.add.assert_not_called()
