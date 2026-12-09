@@ -390,11 +390,7 @@ class Guardian:
                     self.api.send(uid,'غير مصرح | Owner authorization required.')
                     return
                 if cmd=='/audit' and len(parts)==2:
-                    admins=self.api.call('getChatAdministrators',chat_id=cid,return_bots=True)
-                    rows=[f'{a["user"]["id"]}: {a["status"]}\n'+', '.join(admin_signature(a)[1]) for a in admins]
-                    out='🛡️ Security audit | مراجعة الصلاحيات\n'+'\n'.join(rows)
-                    for i in range(0,len(out),3500): self.api.send(uid,out[i:i+3500])
-                    return
+                    return self.ui.admin_audit(uid,cid)
                 if cmd in ('/links','/posts') and len(parts)==3 and parts[2] in ('on','off'):
                     self.store.mode(cid,cmd[1:],parts[2]=='on')
                     self.api.send(uid,'تم التحديث | Updated.')
@@ -437,7 +433,7 @@ def main():
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.2 guide and subscription started: @%s',me['username'])
+    logging.info('Elle Guardian V1.3 navigation and audit started: @%s',me['username'])
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
