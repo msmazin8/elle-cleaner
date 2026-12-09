@@ -177,7 +177,7 @@ class GuideSubscriptionTests(DashboardTests):
         def api(method,**kw):
             if method=='getChatMember':
                 target=kw['user_id']
-                if kw['chat_id']==-1003968327856:
+                if kw['chat_id'] in ('@elle_msz8',-1003968327856):
                     return {'status':'administrator' if target==99 else 'left'}
                 return {'status':'administrator' if target==99 else 'creator' if target==1 else 'left','can_restrict_members':True}
             return True
@@ -217,3 +217,55 @@ class NavigationAuditTests(GuideSubscriptionTests):
         self.cb(f'ui:admin:{self.cid}:2:0')
         self.assertIn('تعيين وترقية المشرفين',self.a.send.call_args.args[1])
         self.assertNotIn('can_promote_members',self.a.send.call_args.args[1])
+
+
+class NotificationRouteTests(DashboardTests):
+    def enable_public_permission(self):
+        old=self.a.call.side_effect
+        def api(method,**kw):
+            if method=='getChatMember':
+                r=old(method,**kw)
+                return dict(r,can_post_messages=True)
+            if method=='getChat':
+                return {'type':'channel'}
+            return old(method,**kw)
+        self.a.call.side_effect=api
+    def test_private_only(self):
+        self.mode('auto')
+        self.g.handle(self.event())
+        self.assertEqual([x.args[0] for x in self.a.send.call_args_list],[1])
+        self.assertNotIn('User ID:',self.a.send.call_args.args[1])
+    def test_public_only_sanitized(self):
+        self.enable_public_permission()
+        self.s.set_notification_route(self.cid,'public',self.cid)
+        self.mode('auto')
+        self.g.handle(self.event())
+        self.assertEqual([x.args[0] for x in self.a.send.call_args_list],[self.cid])
+        self.assertNotIn('reply_markup',self.a.send.call_args.kwargs)
+        self.assertNotIn('/unban',self.a.send.call_args.args[1])
+    def test_both(self):
+        self.enable_public_permission()
+        self.s.set_notification_route(self.cid,'both',self.cid)
+        self.mode('auto')
+        self.g.handle(self.event())
+        self.assertEqual([x.args[0] for x in self.a.send.call_args_list],[1,self.cid])
+    def test_unsubscribed_auto_pauses(self):
+        old=self.a.call.side_effect
+        self.a.call.side_effect=lambda method,**kw: {'status':'left'} if method=='getChatMember' and kw.get('chat_id')=='@elle_msz8' and kw.get('user_id')==1 else old(method,**kw)
+        self.mode('auto')
+        self.g.handle(self.event())
+        self.assertFalse(self.calls('banChatMember'))
+        self.a.send.assert_not_called()
+    def test_public_destination_requires_permission(self):
+        self.cb(f'ui:dest:{self.cid}:both:channel')
+        self.assertEqual(self.s.notification_route(self.cid),('private',None))
+        self.enable_public_permission()
+        self.cb(f'ui:dest:{self.cid}:both:channel')
+        self.assertEqual(self.s.notification_route(self.cid),('both',self.cid))
+        self.assertTrue(any('تم الاختيار والتحقق' in x.args[1] for x in self.a.send.call_args_list))
+    def test_guardian_post_not_echoed(self):
+        self.enable_public_permission()
+        self.s.set_notification_route(self.cid,'public',self.cid)
+        self.s.mode(self.cid,'posts',True)
+        self.g.handle({'channel_post':{'chat':{'id':self.cid},'message_id':5,'text':'🛡️ Elle Guardian\n\nTest'}})
+        self.a.send.assert_not_called()
