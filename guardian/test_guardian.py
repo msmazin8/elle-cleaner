@@ -126,3 +126,38 @@ class LeaverTests(unittest.TestCase):
         self.mode('auto')
         self.g.handle(self.event(stamp=self.now-600))
         self.assertFalse(self.calls('banChatMember'))
+
+
+class DashboardTests(LeaverTests):
+    def cb(self,data,uid=1):
+        self.g.handle({'callback_query':{'id':'ui','from':{'id':uid},'message':{'chat':{'type':'private','id':uid}},'data':data}})
+    def test_language_menu(self):
+        self.cb('ui:lang:en')
+        self.assertEqual(self.g.ui.lang(1),'en')
+        self.assertIn('Active channels',self.a.send.call_args.args[1])
+    def test_auto_confirmation(self):
+        self.cb(f'ui:mode:{self.cid}:auto')
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+        token=self.g.ui.confirmations[1][0]
+        self.cb('ui:confirm:'+token,uid=3)
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+        self.cb('ui:confirm:'+token)
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'auto')
+    def test_unauthorized_mode(self):
+        self.cb(f'ui:mode:{self.cid}:manual',uid=3)
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+    def test_manual_off_toggle(self):
+        self.cb(f'ui:mode:{self.cid}:manual')
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'manual')
+        self.cb(f'ui:mode:{self.cid}:off')
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+    def test_channel_dashboard(self):
+        self.cb(f'ui:channel:{self.cid}')
+        rows=self.a.send.call_args.kwargs['reply_markup']['inline_keyboard']
+        self.assertTrue(any(b.get('callback_data')==f'ui:leavers:{self.cid}' for row in rows for b in row))
+    def test_cancel_auto_confirmation(self):
+        self.cb(f'ui:mode:{self.cid}:auto')
+        token=self.g.ui.confirmations[1][0]
+        self.cb(f'ui:channel:{self.cid}')
+        self.cb('ui:confirm:'+token)
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
