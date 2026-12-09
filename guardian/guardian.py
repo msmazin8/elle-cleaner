@@ -103,6 +103,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS leaver_modes(cid INTEGER PRIMARY KEY,mode TEXT NOT NULL,since INTEGER NOT NULL);
         CREATE TABLE IF NOT EXISTS departures(cid INTEGER,uid INTEGER,event_at INTEGER NOT NULL,state TEXT NOT NULL,PRIMARY KEY(cid,uid));
+        CREATE TABLE IF NOT EXISTS notification_routes(cid INTEGER PRIMARY KEY,mode TEXT NOT NULL,target INTEGER);
         """)
     def channel(self,cid):
         return self.db.execute('SELECT cid,uid,title,active,links,posts FROM channels WHERE cid=?',(cid,)).fetchone()
@@ -114,6 +115,7 @@ class Store:
                 self.db.execute('DELETE FROM domains WHERE cid=?',(cid,))
                 self.db.execute('DELETE FROM leaver_modes WHERE cid=?',(cid,))
                 self.db.execute('DELETE FROM departures WHERE cid=?',(cid,))
+                self.db.execute('DELETE FROM notification_routes WHERE cid=?',(cid,))
             self.db.execute('INSERT INTO channels(cid,uid,title) VALUES(?,?,?) ON CONFLICT(cid) DO UPDATE SET title=excluded.title,active=1',(cid,uid,title))
     def channels(self,uid):
         return self.db.execute('SELECT cid,title,active FROM channels WHERE uid=? ORDER BY cid',(uid,)).fetchall()
@@ -149,6 +151,12 @@ class Store:
         with self.db: self.db.execute('UPDATE departures SET state=? WHERE cid=? AND uid=?',(state,cid,uid))
     def pending_departures(self,cid):
         return self.db.execute("SELECT uid,event_at FROM departures WHERE cid=? AND state='pending' AND event_at>=? ORDER BY event_at DESC LIMIT 25",(cid,int(time.time())-86400)).fetchall()
+    def notification_route(self,cid):
+        return self.db.execute('SELECT mode,target FROM notification_routes WHERE cid=?',(cid,)).fetchone() or ('private',None)
+    def set_notification_route(self,cid,mode,target=None):
+        if mode not in ('private','public','both') or (mode!='private' and not isinstance(target,int)):
+            raise ValueError('notification route')
+        with self.db: self.db.execute('INSERT OR REPLACE INTO notification_routes VALUES(?,?,?)',(cid,mode,target if mode!='private' else None))
     def offset(self):
         r=self.db.execute("SELECT value FROM settings WHERE key='offset'").fetchone()
         return int(r[0]) if r else 0
@@ -160,7 +168,7 @@ class Guardian:
         self.ui=Dashboard(self)
     def subscribed(self,uid):
         try:
-            official=os.getenv('REQUIRED_CHANNEL_ID','-1003968327856')
+            official=os.getenv('REQUIRED_CHANNEL_ID','@elle_msz8')
             chat=int(official) if official.lstrip('-').isdigit() else official
             admin=self.api.call('getChatMember',chat_id=chat,user_id=self.bot_id)
             if admin.get('status') not in ('administrator','creator'): return False
@@ -175,18 +183,55 @@ class Guardian:
     def authorized(self,cid,uid):
         r=self.store.channel(cid)
         return bool(r and r[1]==uid and r[3] and self.bot_admin(cid) and self.owner(cid,uid))
-    def notify(self,r,text):
+    def public_target(self,cid,uid,target):
+        # Destination is either the protected channel or its current linked discussion group.
+        if not self.authorized(cid,uid): return False
+        if target==cid:
+            p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
+            return p.get('status')=='administrator' and p.get('can_post_messages') is True
+        ch=self.api.call('getChat',chat_id=cid)
+        if ch.get('linked_chat_id')!=target: return False
+        group=self.api.call('getChat',chat_id=target)
+        if group.get('type')!='supergroup': return False
+        user=self.api.call('getChatMember',chat_id=target,user_id=uid)
+        bot=self.api.call('getChatMember',chat_id=target,user_id=self.bot_id)
+        return user.get('status') in ('creator','administrator') and bot.get('status')=='administrator'
+    def notify(self,r,text,public=None,keyboard=None):
         if not r or not r[3]: return
         cid,uid,title,*_=r
         if not self.bot_admin(cid) or not self.owner(cid,uid):
             self.store.disable(cid)
             return
-        self.api.send(uid,'🛡️ Elle Guardian\n'+title+'\n'+text,link_preview_options={'is_disabled':True})
+        if not self.subscribed(uid): return
+        mode,target=self.store.notification_route(cid)
+        if mode in ('private','both'):
+            try:
+                kw={'link_preview_options':{'is_disabled':True}}
+                if keyboard:kw['reply_markup']={'inline_keyboard':keyboard}
+                self.api.send(uid,'🛡️ Elle Guardian\n'+title+'\n\n'+text,**kw)
+            except APIError: logging.warning('Private notification unavailable')
+        if public and mode in ('public','both'):
+            try:
+                if self.public_target(cid,uid,target):
+                    self.api.send(target,'🛡️ Elle Guardian\n\n'+public,link_preview_options={'is_disabled':True})
+                else: logging.warning('Public notification destination no longer authorized')
+            except APIError: logging.warning('Public notification unavailable')
+    def departure_message(self,uid,result):
+        t=lambda ar,en:self.ui.tr(uid,ar,en)
+        messages={
+            'banned':t('✅ تم حظر عضو غادر القناة طوعاً، ولن يتمكن من العودة حتى رفع الحظر.','✅ A member who left voluntarily has been banned. They cannot rejoin until unbanned.'),
+            'ignored':t('✅ تم تجاهل المغادرة دون حظر.','✅ Departure ignored. No ban applied.'),
+            'permissions':t('⚠️ تعذر الحظر: تحقق من صلاحيات البوت.','⚠️ Ban unavailable: check bot permissions.'),
+            'uncertain':t('⚠️ تعذر تأكيد نتيجة الحظر. راجع قائمة الحالات المسجلة.','⚠️ Ban result could not be verified. Review recorded cases.'),
+            'skipped':t('ℹ️ لم يُنفذ الحظر لأن حالة العضوية تغيرت.','ℹ️ No ban applied because membership changed.'),
+            'no_pending':t('ℹ️ لا يوجد طلب صالح للحظر.','ℹ️ No valid pending ban request.'),
+            'protected':t('ℹ️ الحساب مستثنى من الحظر.','ℹ️ Account is exempt from bans.')}
+        return messages.get(result,t('تعذر تنفيذ الطلب.','Request could not be completed.'))
     def can_ban(self,cid):
         p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
         return p.get('status')=='administrator' and p.get('can_restrict_members') is True
     def ban_departure(self,cid,owner,target,mode,stamp=None):
-        if not self.authorized(cid,owner) or not self.can_ban(cid):
+        if not self.authorized(cid,owner) or not self.subscribed(owner) or not self.can_ban(cid):
             return 'permissions'
         current,since=self.store.leaver_mode(cid)
         d=self.store.departure(cid,target)
@@ -220,13 +265,20 @@ class Guardian:
         if old.get('status')!='member' or new.get('status')!='left' or e.get('from',{}).get('id')!=target: return
         mode,since=self.store.leaver_mode(cid)
         if mode=='off' or stamp<since or not 0<=time.time()-stamp<=300: return
-        if not self.authorized(cid,owner): return
+        if not self.authorized(cid,owner) or not self.subscribed(owner): return
         if not self.store.record_departure(cid,target,stamp): return
+        t=lambda ar,en:self.ui.tr(owner,ar,en)
         if mode=='manual':
-            self.api.send(owner,f'🚪 مغادرة طوعية | Voluntary departure\n{r[2]}\nUser ID: {target}\nاحظر فقط إذا أردت منع العودة. | Ban only to prevent rejoining.',reply_markup={'inline_keyboard':[[{'text':'حظر | Ban','callback_data':f'lb:{cid}:{target}:{stamp}'},{'text':'تجاهل | Ignore','callback_data':f'li:{cid}:{target}:{stamp}'}]]})
+            name=(' @'+user['username']) if user.get('username') else (' '+str(user.get('first_name','')).strip() if user.get('first_name') else '')
+            private=t('🚪 مغادرة جديدة\nغادر عضو القناة طوعاً.'+name+'\nهل ترغب بمنعه من العودة؟','🚪 New departure\nA member left voluntarily.'+name+'\nPrevent them from rejoining?')
+            public=t('🚪 تم رصد مغادرة عضو. القرار بانتظار مراجعة الإدارة.','🚪 A member left. Awaiting administrator review.')
+            self.notify(r,private,public,[[{'text':t('🚫 حظر','🚫 Ban'),'callback_data':f'lb:{cid}:{target}:{stamp}'},{'text':t('✅ تجاهل','✅ Ignore'),'callback_data':f'li:{cid}:{target}:{stamp}'}]])
         elif mode=='auto':
             result=self.ban_departure(cid,owner,target,'auto',stamp)
-            self.notify(r,f'🚪 Auto leaver ban | حظر المغادرين التلقائي\nUser ID: {target}\nResult: {result}\n/unban {cid} {target}')
+            message=self.departure_message(owner,result)
+            public=message if result=='banned' else None
+            self.notify(r,t('🚪 حماية المغادرين','🚪 Leaver protection')+'\n'+message,public,
+                [[{'text':t('🔓 إدارة الحظر','🔓 Manage bans'),'callback_data':f'ui:bans:{cid}'}]])
     def handle_callback(self,cb):
         uid=cb.get('from',{}).get('id')
         chat=cb.get('message',{}).get('chat',{})
@@ -253,8 +305,16 @@ class Guardian:
                 result='ignored'
             else:
                 result=self.ban_departure(cid,uid,target,'manual',stamp)
-            self.api.call('answerCallbackQuery',callback_query_id=cb['id'],text=result)
-            self.api.send(uid,f'النتيجة | Result: {result}\nUser ID: {target}')
+            self.api.call('answerCallbackQuery',callback_query_id=cb['id'],text=self.ui.tr(uid,'تمت معالجة الطلب','Request processed'))
+            self.ui.send(uid,self.departure_message(uid,result),[[self.ui.channel_button(uid,cid)]])
+            if result=='banned':
+                r=self.store.channel(cid)
+                mode,target_chat=self.store.notification_route(cid)
+                if mode in ('public','both') and self.subscribed(uid):
+                    try:
+                        if self.public_target(cid,uid,target_chat):
+                            self.api.send(target_chat,'🛡️ Elle Guardian\n\n'+self.departure_message(uid,result),link_preview_options={'is_disabled':True})
+                    except APIError: logging.warning('Public notification unavailable')
         except (ValueError,APIError):
             self.api.call('answerCallbackQuery',callback_query_id=cb['id'],text='Expired or unauthorized',show_alert=True)
     def handle(self,u):
@@ -269,7 +329,8 @@ class Guardian:
                 self.store.disable(ch['id'])
                 self.api.send(r[1],'⚠️ توقفت مراقبة إحدى قنواتك المسجلة بسبب فقدان صلاحية البوت. أعد الربط بعد التحقق.\nMonitoring stopped for a registered channel after bot admin access was lost. Re-link after checking.')
             elif admin_change(old,new):
-                self.notify(r,'⚠️ تغيرت صلاحيات بوت الحماية | Guardian permissions changed.')
+                t=lambda ar,en:self.ui.tr(r[1],ar,en)
+                self.notify(r,t('⚠️ تغيرت صلاحيات بوت الحماية.','⚠️ Guardian permissions changed.'),t('🛡️ تم رصد تغيير في إعدادات الحماية.','🛡️ Protection settings changed.'))
             return
         if 'chat_member' in u:
             e=u['chat_member']; ch=e['chat']
@@ -288,7 +349,8 @@ class Guardian:
                 user=new.get('user',{})
                 name=user.get('username') or user.get('first_name') or 'Unknown'
                 a,b=admin_signature(old),admin_signature(new)
-                self.notify(r,f'⚠️ تغيّر إداري | Administrator change\n{name} ({user.get("id")})\n{a[0]} → {b[0]}\nAdded: {", ".join(sorted(set(b[1])-set(a[1]))) or "-"}\nRemoved: {", ".join(sorted(set(a[1])-set(b[1]))) or "-"}')
+                t=lambda ar,en:self.ui.tr(r[1],ar,en)
+                self.notify(r,t(f'⚠️ تغيّر إداري\nالحساب: {name}\nراجع تدقيق المشرفين لمعرفة التفاصيل.',f'⚠️ Administrator change\nAccount: {name}\nOpen Admin audit for details.'),t('⚠️ تم رصد تغيير في إدارة القناة.','⚠️ An administrator change was detected.'))
             return
         for key in ('channel_post','edited_channel_post'):
             if key not in u: continue
@@ -299,7 +361,15 @@ class Guardian:
                 event='تعديل منشور | Post edited' if key.startswith('edited') else 'منشور جديد | New post'
                 notice=f'{event}\nMessage ID: {msg["message_id"]}'
                 if unknown: notice+='\n⚠️ نطاقات غير معتمدة (ليست حكماً بأنها ضارة) | Unapproved domains (not proof of harm):\n'+', '.join(unknown)
-                self.notify(r,notice)
+                t=lambda ar,en:self.ui.tr(r[1],ar,en)
+                event=t('تعديل منشور','Post edited') if key.startswith('edited') else t('منشور جديد','New post')
+                private='📝 '+event
+                if unknown:private+='\n'+t('نطاقات غير معتمدة (ليست بالضرورة ضارة):','Unapproved domains (not necessarily harmful):')+'\n'+', '.join(unknown)
+                # Never broadcast raw URLs or identifiers. Ignore Guardian's own posts to prevent loops.
+                # Channel posts may not expose the bot sender; suppress all posts matching our fixed prefix.
+                if (msg.get('text') or msg.get('caption') or '').startswith('🛡️ Elle Guardian\n\n'): return
+                # Post alerts are private-only: posting an alert for each post creates noise/feedback.
+                if self.store.notification_route(r[0])[0] in ('private','both'):self.notify(r,private)
             return
         msg=u.get('message',{})
         if msg.get('chat',{}).get('type')!='private': return
@@ -427,13 +497,13 @@ def main():
     except APIError: logging.warning('Command menu setup failed')
     bot=Guardian(api,store,me['id'])
     try:
-        ref=os.getenv('REQUIRED_CHANNEL_ID','-1003968327856')
+        ref=os.getenv('REQUIRED_CHANNEL_ID','@elle_msz8')
         official=int(ref) if ref.lstrip('-').isdigit() else ref
         status=api.call('getChatMember',chat_id=official,user_id=me['id']).get('status')
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.3 navigation and audit started: @%s',me['username'])
+    logging.info('Elle Guardian V1.4 notification routing started: @%s',me['username'])
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
