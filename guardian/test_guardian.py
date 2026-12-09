@@ -193,3 +193,27 @@ class GuideSubscriptionTests(DashboardTests):
     def test_official_bot_not_admin(self):
         self.a.call.side_effect=lambda method,**kw: {'status':'member'}
         self.assertFalse(self.g.subscribed(1))
+
+
+class NavigationAuditTests(GuideSubscriptionTests):
+    def test_verify_replaces_subscription_message(self):
+        self.cb('ui:lang:en')
+        self.a.call.reset_mock()
+        self.g.handle({'callback_query':{'id':'v','from':{'id':1},'message':{'chat':{'id':1,'type':'private'},'message_id':42},'data':'ui:verify'}})
+        edit=[x for x in self.a.call.call_args_list if x.args[0]=='editMessageText']
+        self.assertEqual(len(edit),1)
+        self.assertEqual(edit[0].kwargs['message_id'],42)
+        rows=edit[0].kwargs['reply_markup']['inline_keyboard']
+        self.assertFalse(any(b.get('callback_data')=='ui:verify' or b.get('text')=='📢 Join channel' for row in rows for b in row))
+    def test_admin_real_type_and_translation(self):
+        self.cb('ui:lang:ar')
+        old=self.a.call.side_effect
+        admins=[{'status':'administrator','user':{'id':2,'username':'HumanName','is_bot':False},'can_promote_members':True},{'status':'administrator','user':{'id':99,'username':'BotName','is_bot':True},'can_manage_chat':True}]
+        self.a.call.side_effect=lambda method,**kw: admins if method=='getChatAdministrators' else old(method,**kw)
+        self.cb(f'ui:audit:{self.cid}')
+        rows=self.a.send.call_args.kwargs['reply_markup']['inline_keyboard']
+        self.assertTrue(any('مشرف بشري' in b['text'] and 'HumanName' in b['text'] for row in rows for b in row))
+        self.assertTrue(any('بوت مشرف' in b['text'] and 'BotName' in b['text'] for row in rows for b in row))
+        self.cb(f'ui:admin:{self.cid}:2:0')
+        self.assertIn('تعيين وترقية المشرفين',self.a.send.call_args.args[1])
+        self.assertNotIn('can_promote_members',self.a.send.call_args.args[1])
