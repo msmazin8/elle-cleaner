@@ -1,6 +1,10 @@
 .env
+.env.*
 *.session*
+*.sqlite*
+*.db
 *.log
 .venv
 __pycache__
 .git
+data

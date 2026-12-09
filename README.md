@@ -1,12 +1,15 @@
-# Elle Cleaner Cloud
-نسخة من V0.1 معدة للنشر على Railway كعامل دائم. لا تحتاج منفذ HTTP أو نطاقاً عاماً.
+# Elle Cleaner V2 beta
 
-1. أنشئ مستودع GitHub خاصاً وارفع محتويات هذا المجلد مباشرة إلى جذر المستودع. لا ترفع أسراراً أو ملفات جلسة.
-2. Railway: New Project > Deploy from GitHub repo. اختر المستودع. يستخدم Dockerfile تلقائياً، وأمر التشغيل python main.py.
-3. أضف Volume بمسار /data لحفظ جلسة البوت والسجل. أضف DATA_DIR=/data في Variables. أوقف Serverless واجعل عدد النسخ 1. لا تشغّل نسخة محلية بالتوازي.
-4. أدخل القيم التالية في Variables فقط: API_ID, API_HASH, BOT_TOKEN, OWNER_ID, CHANNEL_ID, CHANNEL_USERNAME (للقناة العامة)، TRUSTED_IDS (معرفات رقمية مفصولة بفواصل أو فارغ)، MAX_PER_CLEANUP=25.
-5. إذا لم تعرف المعرفات، يمكن تشغيل discover_ids.py مؤقتاً بأمر تشغيل python discover_ids.py بعد إدخال المفاتيح الثلاثة الأولى. أرسل /myid للبوت من حسابك، وانشر رسالة اختبار بالقناة بعد إضافة البوت مشرفاً، واقرأ معرفي الحساب والقناة في Logs. ثم أعد أمر التشغيل python main.py وأدخل المعرفات. احتفظ بالـ Volume نفسه، خصوصاً للقناة الخاصة. لا تشارك السجلات أو الأسرار. قد يلزم منشور جديد حتى يتعرف البوت إلى القناة الخاصة.
-6. Deploy. افتح البوت وأرسل /start ثم /status ثم /scan. لا توافق على أي حظر قبل مراجعة النتائج. قد يحد Telegram من رؤية المشتركين؛ لا يعني الفحص بالضرورة جميع الأعضاء.
-7. الفحص اليومي الساعة 9 صباحاً بتوقيت اليمن عند استمرار التشغيل. الحذف (الحظر من القناة) يتطلب موافقة المالك لكل دفعة. لا تستخدم حساب المستخدم الشخصي أو رموز تسجيل دخوله. راقب تكاليف الاستضافة.
+Multi-user, multi-channel Telegram moderation tool. Preview-only by default. Public beta: validate live Telegram access and report issues; coverage varies by channel.
 
-اختبارات القواعد: python -m unittest -v test_rules. لم يتم اختبار اتصال حي بتليجرام أو نشر Railway في هذه البيئة.
+## Commands
+- Add bot as channel admin with ban permission; send /add @channel privately. Numeric channel IDs require a resolvable cached entity.
+- /channels, /use -100…, /remove -100…, /status manage your own channels.
+- /scan opens a range menu (100, 250, 500, 1000); /scan 501-1000 selects custom positions. 1-based, max 1000 per request, max end 10000. Telegram may expose only part of membership and order may change; this is not a stable snapshot. Requests obey rate limits.
+- /review and /cancel manage the current approval. Approval is bound to the requesting user and selected channel, single-use, expires after two hours. Only Telegram Deleted/Fake/Scam flags qualify, with current rights and flags rechecked before each ban. Max 25 per approval.
+- /admin shows aggregate stats to the platform owner. /block ID and /unblock ID manage access to the bot, not membership of Telegram channels.
+
+## Deployment
+Keep PUBLIC_BETA=0 and ALLOW_BANS=0 for owner-only preview testing. Enable registration and bans separately only after end-to-end testing and explicit release approval. Use one replica and a private persistent /data volume for SQLite and the Telegram bot session. Do not run the same bot token in parallel with V1. Never commit secrets, databases or sessions. The old V1 registrations and scheduled scan are not migrated automatically. The owner must register a channel again in V2. Daily scan is opt-in with /daily on or /daily off; first 100 accessible members of the selected channel at 09:00 Yemen time, no automatic bans. /language selects Arabic or English for menus and scan reports; some diagnostics remain bilingual.
+
+Run python -m unittest discover -v and python -m py_compile main.py range_rules.py. These tests do not exercise real Telegram permission or participant APIs. Verify live scan coverage, private channel onboarding, persistence and permissions with a test channel before release. Review hosting costs.
