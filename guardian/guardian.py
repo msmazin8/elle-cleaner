@@ -256,6 +256,11 @@ class Guardian:
             if ch.get('type')!='channel': return
             old,new=e['old_chat_member'],e['new_chat_member']
             r=self.store.channel(ch['id'])
+            target=new.get('user',{}).get('id')
+            if r and r[3] and target and new.get('status') in ('member','administrator','creator'):
+                d=self.store.departure(ch['id'],target)
+                if d and d[1]=='pending' and e.get('date',0)>=d[0]:
+                    self.store.departure_state(ch['id'],target,'rejoined')
             self.handle_departure(e,r)
             if admin_change(old,new):
                 r=self.store.channel(ch['id'])
