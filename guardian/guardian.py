@@ -290,7 +290,10 @@ class Guardian:
         cmd=parts[0].split('@')[0].lower()
         try:
             if cmd in ('/start','/help'):
-                self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\n/leavers CHANNEL_ID off|manual|auto\n/leavers CHANNEL_ID auto confirm (permanent bans)\n/leaverlist CHANNEL_ID\n/unban CHANNEL_ID USER_ID\nحظر المغادرين اختياري ومعطل افتراضياً | Leaver bans off by default.\nSecurity monitoring is not an account takeover guarantee.')
+                self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\n/leavers CHANNEL_ID off|manual|auto\n/leavers CHANNEL_ID auto confirm (permanent bans)\n/leaverlist CHANNEL_ID\n/unban CHANNEL_ID USER_ID\nحظر المغادرين اختياري ومعطل افتراضياً | Leaver bans off by default.\nSecurity monitoring is not an account takeover guarantee.\n/support — الدعم الفني | Support',reply_markup={'inline_keyboard':[[{'text':'💬 الدعم الفني | Contact support','url':'https://t.me/ElleConnectBot'}]]})
+                return
+            if cmd=='/support':
+                self.api.send(uid,'💬 Elle Connect | الدعم الفني الرسمي',reply_markup={'inline_keyboard':[[{'text':'تواصل معنا | Contact us','url':'https://t.me/ElleConnectBot'}]]})
                 return
             if cmd=='/channels':
                 self.api.send(uid,'\n'.join(f'{cid}: {title} ({"active" if active else "paused"})' for cid,title,active in self.store.channels(uid)) or 'لا قنوات | No channels')
