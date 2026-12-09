@@ -161,3 +161,35 @@ class DashboardTests(LeaverTests):
         self.cb(f'ui:channel:{self.cid}')
         self.cb('ui:confirm:'+token)
         self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+
+
+class GuideSubscriptionTests(DashboardTests):
+    def test_guide_sections(self):
+        self.cb('ui:guide')
+        rows=self.a.send.call_args.kwargs['reply_markup']['inline_keyboard']
+        self.assertEqual(sum(b.get('callback_data','').startswith('ui:guide:') for row in rows for b in row),9)
+        self.cb('ui:lang:en')
+        self.cb('ui:guide:leavers')
+        self.assertIn('24 hours',self.a.send.call_args.args[1])
+        self.assertIn('Automatic',self.a.send.call_args.args[1])
+    def test_subscription_gate_and_recovery(self):
+        self.mode('manual')
+        def api(method,**kw):
+            if method=='getChatMember':
+                target=kw['user_id']
+                if kw['chat_id']==-1003968327856:
+                    return {'status':'administrator' if target==99 else 'left'}
+                return {'status':'administrator' if target==99 else 'creator' if target==1 else 'left','can_restrict_members':True}
+            return True
+        self.a.call.side_effect=api
+        self.cb('ui:lang:en')
+        self.assertIn('Join the official',self.a.send.call_args.args[1])
+        self.cb('ui:link')
+        self.assertNotIn(1,self.g.ui.inputs)
+        self.cb(f'ui:mode:{self.cid}:auto')
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'manual')
+        self.cb(f'ui:mode:{self.cid}:off')
+        self.assertEqual(self.s.leaver_mode(self.cid)[0],'off')
+    def test_official_bot_not_admin(self):
+        self.a.call.side_effect=lambda method,**kw: {'status':'member'}
+        self.assertFalse(self.g.subscribed(1))
