@@ -69,7 +69,7 @@ class Dashboard:
         self.send(uid,t(ar,en)+'\n\n'+t(body_ar,body_en),rows)
     def subscription(self,uid):
         t=lambda ar,en:self.tr(uid,ar,en)
-        self.send(uid,t('🔐 للمتابعة، اشترك في القناة الرسمية Elle Bots ثم اضغط تحقق. إذا كنت مالك قناة مرتبطة، تظل خيارات الإيقاف ورفع الحظر متاحة.','🔐 Join the official Elle Bots channel and tap Verify. Linked channel owners can still disable protection and lift bans.'),[
+        self.send(uid,t('🔐 للمتابعة، اشترك في القناة الرسمية Elle Bots ثم اضغط تحقق. تتوقف التنبيهات والحظر التلقائي عند تعذر التحقق من عضويتك. خيارات الإيقاف ورفع الحظر تبقى متاحة.','🔐 Join the official Elle Bots channel and tap Verify. Alerts and automatic bans pause if membership cannot be verified. Existing owners can still disable protection and lift bans.'),[
             [url(t('📢 اشترك في القناة','📢 Join channel'),CHANNEL)],
             [button(t('✅ تحقق من الاشتراك','✅ Verify subscription'),'ui:verify')],
             [button(t('📘 دليل الاستخدام','📘 Guide'),'ui:guide'),url(t('💬 الدعم الفني','💬 Support'),SUPPORT)],
@@ -106,6 +106,35 @@ class Dashboard:
             rows.append([button(('🟢 ' if active else '⏸ ') + title[:45],f'ui:channel:{cid}')])
         rows.extend([[button(t('➕ إضافة قناة','➕ Add channel'),'ui:link')],[self.home_button(uid)]])
         self.send(uid,t('📢 قنواتك\nاختر قناة لإدارة الحماية.','📢 Your channels\nSelect a channel to manage protection.'),rows)
+    def route_label(self,uid,cid):
+        mode,target=self.s.notification_route(cid)
+        t=lambda ar,en:self.tr(uid,ar,en)
+        if mode=='private':return t('البوت فقط','Bot only')
+        dest=t('القناة','Channel') if target==cid else t('مجموعة النقاش','Discussion group')
+        return dest+t(' + البوت',' + Bot') if mode=='both' else dest+t(' فقط',' only')
+    def saved(self,uid,cid,choice,rows=None):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        if self.g.subscribed(uid):
+            self.send(uid,t('✅ تم الاختيار والتحقق بنجاح','✅ Selection saved and verified')+'\n'+choice,rows or [[self.channel_button(uid,cid)]])
+        else:
+            self.send(uid,t('✅ تم حفظ إعداد الاستعادة. الاشتراك غير متحقق.','✅ Recovery setting saved. Subscription not verified.'),rows or [[self.channel_button(uid,cid)]])
+    def notifications(self,uid,cid):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        mode,_=self.s.notification_route(cid)
+        mark=lambda k:'✅ ' if k==mode else ''
+        self.send(uid,t('🔔 إعدادات التنبيهات\nأين ترغب باستلام التنبيهات؟\nالحالي: ','🔔 Notification settings\nWhere should alerts be sent?\nCurrent: ')+self.route_label(uid,cid),[
+            [button(mark('private')+t('💬 البوت فقط','💬 Bot only'),f'ui:route:{cid}:private')],
+            [button(mark('public')+t('📢 القناة / مجموعة النقاش فقط','📢 Channel / discussion group only'),f'ui:route:{cid}:public')],
+            [button(mark('both')+t('📨 الاثنين معاً','📨 Both'),f'ui:route:{cid}:both')],
+            [self.channel_button(uid,cid)]])
+    def route_destination(self,uid,cid,mode):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        rows=[[button(t('📢 القناة المحمية','📢 Protected channel'),f'ui:dest:{cid}:{mode}:channel')]]
+        chat=self.a.call('getChat',chat_id=cid)
+        if chat.get('linked_chat_id'):
+            rows.append([button(t('👥 مجموعة النقاش المرتبطة','👥 Linked discussion group'),f'ui:dest:{cid}:{mode}:group')])
+        rows.append([button(t('↩️ رجوع','↩️ Back'),f'ui:notifications:{cid}')])
+        self.send(uid,t('اختر مكان النشر. الرسائل العامة لن تتضمن أسماء الأعضاء أو أرقام حساباتهم أو أزرار الحظر.','Choose the posting destination. Public alerts omit member names, IDs and ban controls.'),rows)
     def channel(self,uid,cid):
         t=lambda ar,en:self.tr(uid,ar,en)
         r=self.s.channel(cid)
@@ -115,8 +144,9 @@ class Dashboard:
         mode=self.s.leaver_mode(cid)[0]
         state={'off':t('متوقف','Off'),'manual':t('يدوي','Manual'),'auto':t('تلقائي','Automatic')}[mode]
         flag=lambda x:t('مفعّل','On') if x else t('متوقف','Off')
-        self.send(uid,t(f'🛡️ لوحة التحكم\n{r[2]}\n\n🟢 مراقبة المشرفين: مفعّلة\n🔗 الروابط: {flag(r[4])}\n📝 المنشورات: {flag(r[5])}\n🚪 المغادرون: {state}',f'🛡️ Control panel\n{r[2]}\n\n🟢 Admin monitoring: On\n🔗 Links: {flag(r[4])}\n📝 Posts: {flag(r[5])}\n🚪 Leavers: {state}'),[
+        self.send(uid,t(f'🛡️ لوحة التحكم\n{r[2]}\n\n🟢 مراقبة المشرفين: مفعّلة\n🔗 الروابط: {flag(r[4])}\n📝 المنشورات: {flag(r[5])}\n🚪 المغادرون: {state}\n🔔 التنبيهات: {self.route_label(uid,cid)}',f'🛡️ Control panel\n{r[2]}\n\n🟢 Admin monitoring: On\n🔗 Links: {flag(r[4])}\n📝 Posts: {flag(r[5])}\n🚪 Leavers: {state}\n🔔 Alerts: {self.route_label(uid,cid)}'),[
             [button(t('🚪 حظر المغادرين','🚪 Leaver protection'),f'ui:leavers:{cid}')],
+            [button(t('🔔 إعدادات التنبيهات','🔔 Notification settings'),f'ui:notifications:{cid}')],
             [button(t('🔗 مراقبة الروابط','🔗 Link monitoring'),f'ui:links:{cid}'),button(t('📝 المنشورات','📝 Posts'),f'ui:posts:{cid}')],
             [button(t('👮 تدقيق المشرفين','👮 Admin audit'),f'ui:audit:{cid}'),button(t('📊 حالة الحماية','📊 Status'),f'ui:status:{cid}')],
             [button(t('⏸ إيقاف الربط','⏸ Unlink'),f'ui:unlink:{cid}'),button(t('📢 قنواتي','📢 My channels'),'ui:channels')],
@@ -130,6 +160,7 @@ class Dashboard:
             [button(mark('auto')+t('⚡ تلقائي: حظر المغادر طوعاً','⚡ Auto: ban voluntary leavers'),f'ui:mode:{cid}:auto')],
             [button(mark('off')+t('🔕 إيقاف الحظر','🔕 Turn off'),f'ui:mode:{cid}:off')],
             [button(t('📋 طلبات المراجعة','📋 Pending review'),f'ui:pending:{cid}'),button(t('🔓 رفع الحظر','🔓 Unban'),f'ui:bans:{cid}')],
+            [button(t('🔔 مكان إرسال التنبيهات','🔔 Alert destination'),f'ui:notifications:{cid}')],
             [self.channel_button(uid,cid)]])
     def links(self,uid,cid):
         t=lambda ar,en:self.tr(uid,ar,en)
@@ -182,6 +213,7 @@ class Dashboard:
                 self.begin(uid,action,cid)
                 return True
             self.s.allow(cid,text.lower(),action=='allow')
+            self.saved(uid,cid,t('تم تحديث النطاقات المعتمدة.','Approved domains updated.'),[[button(t('↩️ الروابط','↩️ Links'),f'ui:links:{cid}')]])
             self.links(uid,cid)
             return True
         fake=dict(msg,text=cmd)
@@ -295,9 +327,11 @@ class Dashboard:
             if kind=='auto':
                 if not self.g.can_ban(cid): return self.send(uid,t('امنح البوت صلاحية حظر المستخدمين.','Grant the bot ban permission.'),[[self.channel_button(uid,cid)]])
                 self.s.set_leaver_mode(cid,'auto')
+                self.saved(uid,cid,t('⚡ الحظر التلقائي مفعّل.','⚡ Automatic ban enabled.'))
                 return self.leavers(uid,cid)
             if kind=='unlink':
                 self.s.disable(cid)
+                self.saved(uid,cid,t('تم إيقاف المراقبة.','Monitoring disabled.'),[[button(t('📢 قنواتي','📢 My channels'),'ui:channels')]])
                 return self.channels(uid)
             if kind=='unban':
                 d=self.s.departure(cid,target)
@@ -314,6 +348,21 @@ class Dashboard:
         if not self.g.authorized(cid,uid):
             return self.send(uid,t('غير مصرح.','Unauthorized.'),[[self.home_button(uid)]])
         if action not in ('leavers','bans','unban','unlink','mode','toggle','links','posts') and not self.g.subscribed(uid): return self.subscription(uid)
+        if action=='notifications':return self.notifications(uid,cid)
+        if action=='route' and len(parts)==4 and parts[3] in ('private','public','both'):
+            mode=parts[3]
+            if mode=='private':
+                self.s.set_notification_route(cid,mode)
+                self.saved(uid,cid,self.route_label(uid,cid))
+                return self.notifications(uid,cid)
+            return self.route_destination(uid,cid,mode)
+        if action=='dest' and len(parts)==5 and parts[3] in ('public','both') and parts[4] in ('channel','group'):
+            target=cid if parts[4]=='channel' else self.a.call('getChat',chat_id=cid).get('linked_chat_id')
+            if not target or not self.g.public_target(cid,uid,target):
+                return self.send(uid,t('⚠️ تعذر التحقق من صلاحية النشر. امنح البوت صلاحية النشر في القناة أو أضفه مشرفاً في مجموعة النقاش المرتبطة. لم يتم تغيير الإعداد.','⚠️ Posting permission could not be verified. Grant the bot channel posting permission or add it as an admin in the linked discussion group. Setting unchanged.'),[[button(t('↩️ حاول مجدداً','↩️ Try again'),f'ui:notifications:{cid}')]])
+            self.s.set_notification_route(cid,parts[3],target)
+            self.saved(uid,cid,self.route_label(uid,cid))
+            return self.notifications(uid,cid)
         if action=='leavers': return self.leavers(uid,cid)
         if action=='mode' and len(parts)==4:
             mode=parts[3]
@@ -323,6 +372,7 @@ class Dashboard:
                 return self.send(uid,t('امنح البوت صلاحية حظر المستخدمين.','Grant the bot ban permission.'),[[self.channel_button(uid,cid)]])
             if mode=='auto':return self.confirm(uid,cid,'auto')
             self.s.set_leaver_mode(cid,mode)
+            self.saved(uid,cid,t('👤 تم تفعيل الحظر اليدوي.' if mode=='manual' else '🔕 تم إيقاف حظر المغادرين.','👤 Manual ban enabled.' if mode=='manual' else '🔕 Leaver bans disabled.'))
             return self.leavers(uid,cid)
         if action=='pending':
             rows=[]
@@ -350,6 +400,7 @@ class Dashboard:
             on=not r[4 if key=='links' else 5]
             if on and not self.g.subscribed(uid):return self.subscription(uid)
             self.s.mode(cid,key,on)
+            self.saved(uid,cid,t('تم تفعيل التنبيه.' if on else 'تم إيقاف التنبيه.','Alerts enabled.' if on else 'Alerts disabled.'))
             return self.channel(uid,cid)
         if action=='audit': return self.admin_audit(uid,cid,int(parts[3]) if len(parts)==4 else 0)
         if action=='admin' and len(parts)==5: return self.admin_detail(uid,cid,int(parts[3]),int(parts[4]))
