@@ -7,6 +7,7 @@ import secrets
 import sqlite3
 from pathlib import Path
 from time import monotonic
+from datetime import datetime, timedelta, timezone
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, Button, functions, types, utils, errors
 from rules import eligible, flags
@@ -28,6 +29,7 @@ class Store:
             PRIMARY KEY(uid,cid));
         CREATE TABLE IF NOT EXISTS selected(uid INTEGER PRIMARY KEY,cid INTEGER);
         CREATE TABLE IF NOT EXISTS blocked(uid INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS preferences(uid INTEGER PRIMARY KEY, lang TEXT NOT NULL DEFAULT 'ar', daily INTEGER NOT NULL DEFAULT 0);
         """)
     def add(self, uid, cid, peer):
         with self.db:
@@ -50,6 +52,17 @@ class Store:
         with self.db:
             self.db.execute('DELETE FROM channels WHERE uid=? AND cid=?',(uid,cid))
             self.db.execute('DELETE FROM selected WHERE uid=? AND cid=?',(uid,cid))
+    def language(self,uid):
+        r=self.db.execute('SELECT lang FROM preferences WHERE uid=?',(uid,)).fetchone()
+        return r[0] if r else 'ar'
+    def set_language(self,uid,lang):
+        with self.db:
+            self.db.execute('INSERT INTO preferences(uid,lang) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET lang=excluded.lang',(uid,lang))
+    def daily(self,uid,enabled):
+        with self.db:
+            self.db.execute('INSERT INTO preferences(uid,daily) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET daily=excluded.daily',(uid,int(enabled)))
+    def daily_users(self):
+        return [r[0] for r in self.db.execute('SELECT uid FROM preferences WHERE daily=1 ORDER BY uid')]
     def stats(self):
         return self.db.execute('SELECT count(DISTINCT uid),count(DISTINCT cid) FROM channels').fetchone()
     def blocked(self,uid):
@@ -80,6 +93,8 @@ class Cleaner:
         return uid==self.owner or (self.public and not self.store.blocked(uid))
     def safe(self,uid):
         return {uid,self.owner,self.bot_id}|self.trusted
+    def tr(self,uid,ar,en):
+        return en if self.store.language(uid)=='en' else ar
     async def send(self,uid,msg,**kwargs):
         await self.client.send_message(uid,msg,parse_mode=None,**kwargs)
     def flood(self,exc):
@@ -121,13 +136,40 @@ class Cleaner:
         for uid,stamp in list(self.last_scan.items()):
             if now-stamp>=30: self.last_scan.pop(uid,None)
 
+    async def language_menu(self,uid):
+        await self.send(uid,'اختر اللغة / Choose language',buttons=[[Button.inline('العربية',data='lang:ar'),Button.inline('English',data='lang:en')]])
+    async def help(self,uid):
+        await self.send(uid,self.tr(uid,
+            '🛡️ Elle Cleaner V2\n/add @channel إضافة قناة\n/channels قنواتك\n/use -100… اختيار قناة\n/remove -100… إلغاء الربط\n/scan اختر النطاق\n/scan 501-1000 نطاق مخصص\n/review مراجعة\n/cancel إلغاء\n/status الحالة\n/language اللغة\n/daily on أو off للفحص اليومي الاختياري للقناة المحددة',
+            '🛡️ Elle Cleaner V2\n/add @channel link a channel\n/channels your channels\n/use -100… select a channel\n/remove -100… unlink\n/scan choose a range\n/scan 501-1000 custom range\n/review inspect candidates\n/cancel cancel approval\n/status status\n/language language\n/daily on or off for optional daily scan of selected channel'),
+            buttons=[[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang')]])
+    async def daily_loop(self):
+        tz=timezone(timedelta(hours=3))
+        while True:
+            now=datetime.now(tz)
+            due=now.replace(hour=9,minute=0,second=0,microsecond=0)
+            if due<=now: due+=timedelta(days=1)
+            await asyncio.sleep((due-now).total_seconds())
+            for uid in self.store.daily_users():
+                if not self.allowed(uid): continue
+                try:
+                    async with self.lock:
+                        self.prune()
+                        if self.pending.get(uid): continue
+                        await asyncio.wait_for(self.scan(uid,(1,100)),timeout=180)
+                except errors.FloodWaitError as exc:
+                    self.pending.pop(uid,None)
+                    self.flood(exc)
+                    break
+                except Exception as exc:
+                    self.pending.pop(uid,None)
+                    log.warning('Daily scan failed: %s',type(exc).__name__)
     async def scan_menu(self,uid):
         cid,ch=self.store.active(uid)
         await self.authorize(uid,ch)
         buttons=[[Button.inline(str(n),data=f'scan:{cid}:1-{n}') for n in (100,250)],
                  [Button.inline(str(n),data=f'scan:{cid}:1-{n}') for n in (500,1000)]]
-        await self.send(uid,f'🔎 Channel / القناة: {cid}\nSelect range / اختر النطاق\n'
-                        'Or type /scan 501-1000 for a custom range.',buttons=buttons)
+        await self.send(uid,self.tr(uid,f'🔎 القناة: {cid}\nاختر النطاق أو اكتب /scan 501-1000',f'🔎 Channel: {cid}\nChoose a range or type /scan 501-1000'),buttons=buttons)
 
     async def scan(self,uid,bounds):
         self.check_cooldown()
@@ -218,16 +260,23 @@ class Cleaner:
             parts=(event.raw_text or '').strip().split(maxsplit=1)
             if not parts: return
             cmd=parts[0].split('@')[0].lower(); arg=parts[1].strip() if len(parts)>1 else ''
-            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock'): return
+            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily'): return
             if self.lock.locked(): return await self.send(uid,'Busy / عملية جارية، حاول لاحقاً')
             async with self.lock:
                 self.prune()
                 try:
                     if cmd in ('/start','/help'):
-                        await self.send(uid,'🛡️ Elle Cleaner V2 (Beta)\n/add @channel — إضافة قناة\n/channels — قنواتك\n'
-                            '/use -100… — اختيار قناة\n/remove -100… — إلغاء الربط\n/scan — اختر النطاق\n'
-                            '/scan 501-1000 — نطاق مخصص\n/review /cancel /status\n'
-                            f'Max {MAX_WIDTH} per scan; end ≤ {MAX_END}. Explicit approval required.')
+                        await self.help(uid)
+                    elif cmd=='/language':
+                        await self.language_menu(uid)
+                    elif cmd=='/daily':
+                        if arg not in ('on','off'): raise ValueError('Use /daily on or /daily off')
+                        if arg=='on':
+                            self.check_cooldown()
+                            cid,ch=self.store.active(uid)
+                            await self.authorize(uid,ch)
+                        self.store.daily(uid,arg=='on')
+                        await self.send(uid,self.tr(uid,'تم ضبط الفحص اليومي الساعة 9 صباحاً بتوقيت اليمن، أول 100 حساب متاح، للقناة المحددة. لا حظر تلقائي.','Daily scan preference saved: 09:00 Yemen time, first 100 accessible members of selected channel. No automatic ban.') if arg=='on' else self.tr(uid,'تم إيقاف الفحص اليومي.','Daily scanning disabled.'))
                     elif cmd=='/admin':
                         if uid==self.owner:
                             n,c=self.store.stats()
@@ -277,6 +326,15 @@ class Cleaner:
                 self.prune()
                 try:
                     data=event.data.decode('ascii')
+                    if data=='menu:lang':
+                        await event.answer()
+                        await self.language_menu(uid)
+                        return
+                    if data in ('lang:ar','lang:en'):
+                        self.store.set_language(uid,data.split(':')[1])
+                        await event.answer('✓')
+                        await self.help(uid)
+                        return
                     if data.startswith('scan:'):
                         _,cid,bounds=data.split(':',2)
                         if self.store.active(uid)[0]!=int(cid): raise ValueError('Channel changed')
@@ -297,6 +355,11 @@ class Cleaner:
                     self.pending.pop(uid,None)
                     await self.send(uid,f'Not completed / لم يكتمل: {type(exc).__name__}')
         log.info('Elle Cleaner V2 started; public=%s bans=%s',self.public,self.allow_bans)
-        await self.client.run_until_disconnected()
+        task=asyncio.create_task(self.daily_loop())
+        try:
+            await self.client.run_until_disconnected()
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
 
 if __name__=='__main__': asyncio.run(Cleaner().run())
