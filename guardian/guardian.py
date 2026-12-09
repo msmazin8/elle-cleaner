@@ -158,6 +158,16 @@ class Guardian:
     def __init__(self,api,store,bot_id):
         self.api,self.store,self.bot_id=api,store,bot_id
         self.ui=Dashboard(self)
+    def subscribed(self,uid):
+        try:
+            official=os.getenv('REQUIRED_CHANNEL_ID','-1003968327856')
+            chat=int(official) if official.lstrip('-').isdigit() else official
+            admin=self.api.call('getChatMember',chat_id=chat,user_id=self.bot_id)
+            if admin.get('status') not in ('administrator','creator'): return False
+            member=self.api.call('getChatMember',chat_id=chat,user_id=uid)
+            return member.get('status') in ('member','administrator','creator') or (member.get('status')=='restricted' and member.get('is_member') is True)
+        except APIError:
+            return False
     def owner(self,cid,uid):
         return self.api.call('getChatMember',chat_id=cid,user_id=uid).get('status')=='creator'
     def bot_admin(self,cid):
@@ -235,6 +245,9 @@ class Guardian:
             d=self.store.departure(cid,target)
             if self.store.leaver_mode(cid)[0]!='manual' or d!=(stamp,'pending') or time.time()-stamp>86400:
                 raise ValueError()
+            if action=='lb' and not self.subscribed(uid):
+                self.api.call('answerCallbackQuery',callback_query_id=cb['id'])
+                return self.ui.subscription(uid)
             if action=='li':
                 self.store.departure_state(cid,target,'ignored')
                 result='ignored'
@@ -301,6 +314,14 @@ class Guardian:
                 return self.ui.home(uid)
             if cmd=='/language':
                 return self.ui.language(uid)
+            if cmd=='/guide':
+                return self.ui.guide(uid)
+            # Allow recovery actions even when the owner cannot verify subscription.
+            safe=(cmd in ('/channels','/support','/commands','/unlink','/unban') or
+                  (cmd=='/leavers' and (len(parts)==2 or (len(parts)==3 and parts[2]=='off'))) or
+                  (cmd in ('/links','/posts') and len(parts)==3 and parts[2]=='off'))
+            if not safe and not self.subscribed(uid):
+                return self.ui.subscription(uid)
             if cmd=='/commands':
                 self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\n/leavers CHANNEL_ID off|manual|auto\n/leavers CHANNEL_ID auto confirm (permanent bans)\n/leaverlist CHANNEL_ID\n/unban CHANNEL_ID USER_ID\nحظر المغادرين اختياري ومعطل افتراضياً | Leaver bans off by default.\nSecurity monitoring is not an account takeover guarantee.\n/support — الدعم الفني | Support',reply_markup={'inline_keyboard':[[{'text':'💬 الدعم الفني | Contact support','url':'https://t.me/ElleConnectBot'}]]})
                 return
@@ -409,7 +430,14 @@ def main():
         api.call('setMyCommands',commands=[{'command':'start','description':'Main menu | القائمة الرئيسية'},{'command':'channels','description':'My channels | قنواتي'},{'command':'language','description':'Language | اللغة'},{'command':'support','description':'Support | الدعم الفني'},{'command':'commands','description':'Advanced commands | الأوامر المتقدمة'}])
     except APIError: logging.warning('Command menu setup failed')
     bot=Guardian(api,store,me['id'])
-    logging.info('Elle Guardian V1.1 dashboard started: @%s',me['username'])
+    try:
+        ref=os.getenv('REQUIRED_CHANNEL_ID','-1003968327856')
+        official=int(ref) if ref.lstrip('-').isdigit() else ref
+        status=api.call('getChatMember',chat_id=official,user_id=me['id']).get('status')
+        logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
+    except APIError:
+        logging.warning('Required channel verification ready=False')
+    logging.info('Elle Guardian V1.2 guide and subscription started: @%s',me['username'])
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
