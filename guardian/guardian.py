@@ -1,4 +1,4 @@
-"""Elle Guardian: owner-authorized, read-only channel security monitoring."""
+"""Elle Guardian: owner-authorized security monitoring and opt-in leaver bans."""
 import json
 import logging
 import os
@@ -100,6 +100,8 @@ class Store:
         CREATE TABLE IF NOT EXISTS channels(cid INTEGER PRIMARY KEY,uid INTEGER NOT NULL,title TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,links INTEGER NOT NULL DEFAULT 0,posts INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS domains(cid INTEGER NOT NULL,domain TEXT NOT NULL,PRIMARY KEY(cid,domain));
         CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY,value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS leaver_modes(cid INTEGER PRIMARY KEY,mode TEXT NOT NULL,since INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS departures(cid INTEGER,uid INTEGER,event_at INTEGER NOT NULL,state TEXT NOT NULL,PRIMARY KEY(cid,uid));
         """)
     def channel(self,cid):
         return self.db.execute('SELECT cid,uid,title,active,links,posts FROM channels WHERE cid=?',(cid,)).fetchone()
@@ -109,11 +111,16 @@ class Store:
             if old and old[1]!=uid:
                 self.db.execute('DELETE FROM channels WHERE cid=?',(cid,))
                 self.db.execute('DELETE FROM domains WHERE cid=?',(cid,))
+                self.db.execute('DELETE FROM leaver_modes WHERE cid=?',(cid,))
+                self.db.execute('DELETE FROM departures WHERE cid=?',(cid,))
             self.db.execute('INSERT INTO channels(cid,uid,title) VALUES(?,?,?) ON CONFLICT(cid) DO UPDATE SET title=excluded.title,active=1',(cid,uid,title))
     def channels(self,uid):
         return self.db.execute('SELECT cid,title,active FROM channels WHERE uid=? ORDER BY cid',(uid,)).fetchall()
     def disable(self,cid):
-        with self.db: self.db.execute('UPDATE channels SET active=0 WHERE cid=?',(cid,))
+        with self.db:
+            self.db.execute('UPDATE channels SET active=0 WHERE cid=?',(cid,))
+            self.db.execute('DELETE FROM leaver_modes WHERE cid=?',(cid,))
+            self.db.execute("UPDATE departures SET state='cancelled' WHERE cid=? AND state='pending'",(cid,))
     def mode(self,cid,key,on):
         if key not in ('links','posts'): raise ValueError('mode')
         with self.db: self.db.execute(f'UPDATE channels SET {key}=? WHERE cid=?',(int(on),cid))
@@ -123,6 +130,24 @@ class Store:
             else: self.db.execute('DELETE FROM domains WHERE cid=? AND domain=?',(cid,d))
     def domains(self,cid):
         return [r[0] for r in self.db.execute('SELECT domain FROM domains WHERE cid=? ORDER BY domain',(cid,))]
+    def leaver_mode(self,cid):
+        return self.db.execute('SELECT mode,since FROM leaver_modes WHERE cid=?',(cid,)).fetchone() or ('off',0)
+    def set_leaver_mode(self,cid,mode):
+        if mode not in ('off','manual','auto'): raise ValueError('mode')
+        with self.db:
+            self.db.execute('INSERT OR REPLACE INTO leaver_modes VALUES(?,?,?)',(cid,mode,int(time.time())))
+            self.db.execute("UPDATE departures SET state='cancelled' WHERE cid=? AND state='pending'",(cid,))
+    def departure(self,cid,uid):
+        return self.db.execute('SELECT event_at,state FROM departures WHERE cid=? AND uid=?',(cid,uid)).fetchone()
+    def record_departure(self,cid,uid,stamp):
+        existing=self.departure(cid,uid)
+        if existing and existing[0]>=stamp: return False
+        with self.db: self.db.execute("INSERT OR REPLACE INTO departures VALUES(?,?,?,'pending')",(cid,uid,stamp))
+        return True
+    def departure_state(self,cid,uid,state):
+        with self.db: self.db.execute('UPDATE departures SET state=? WHERE cid=? AND uid=?',(state,cid,uid))
+    def pending_departures(self,cid):
+        return self.db.execute("SELECT uid,event_at FROM departures WHERE cid=? AND state='pending' AND event_at>=? ORDER BY event_at DESC LIMIT 25",(cid,int(time.time())-86400)).fetchall()
     def offset(self):
         r=self.db.execute("SELECT value FROM settings WHERE key='offset'").fetchone()
         return int(r[0]) if r else 0
@@ -145,7 +170,75 @@ class Guardian:
             self.store.disable(cid)
             return
         self.api.send(uid,'🛡️ Elle Guardian\n'+title+'\n'+text,link_preview_options={'is_disabled':True})
+    def can_ban(self,cid):
+        p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
+        return p.get('status')=='administrator' and p.get('can_restrict_members') is True
+    def ban_departure(self,cid,owner,target,mode,stamp=None):
+        if not self.authorized(cid,owner) or not self.can_ban(cid):
+            return 'permissions'
+        current,since=self.store.leaver_mode(cid)
+        d=self.store.departure(cid,target)
+        if current!=mode or not d or d[1]!='pending' or d[0]<since or time.time()-d[0]>86400 or (stamp is not None and d[0]!=stamp):
+            return 'no_pending'
+        if target in (owner,self.bot_id):
+            self.store.departure_state(cid,target,'protected')
+            return 'protected'
+        member=self.api.call('getChatMember',chat_id=cid,user_id=target)
+        if member.get('status')!='left' or member.get('user',{}).get('is_bot'):
+            self.store.departure_state(cid,target,'skipped')
+            return 'skipped'
+        # Mark before making the mutation; ambiguous network failures require manual inspection.
+        self.store.departure_state(cid,target,'attempted')
+        try:
+            result=self.api.call('banChatMember',chat_id=cid,user_id=target)
+            if result is not True: return 'uncertain'
+        except APIError:
+            return 'uncertain'
+        self.store.departure_state(cid,target,'banned')
+        return 'banned'
+    def handle_departure(self,e,r):
+        if not r or not r[3]: return
+        cid,owner=r[:2]
+        old,new=e['old_chat_member'],e['new_chat_member']
+        user=new.get('user',{})
+        target=user.get('id')
+        stamp=e.get('date',0)
+        if not isinstance(target,int) or target<=0 or target in (owner,self.bot_id) or user.get('is_bot'): return
+        # Voluntary departure only; ignore kicks, admin removals and membership changes.
+        if old.get('status')!='member' or new.get('status')!='left' or e.get('from',{}).get('id')!=target: return
+        mode,since=self.store.leaver_mode(cid)
+        if mode=='off' or stamp<since or not 0<=time.time()-stamp<=300: return
+        if not self.authorized(cid,owner): return
+        if not self.store.record_departure(cid,target,stamp): return
+        if mode=='manual':
+            self.api.send(owner,f'🚪 مغادرة طوعية | Voluntary departure\n{r[2]}\nUser ID: {target}\nاحظر فقط إذا أردت منع العودة. | Ban only to prevent rejoining.',reply_markup={'inline_keyboard':[[{'text':'حظر | Ban','callback_data':f'lb:{cid}:{target}:{stamp}'},{'text':'تجاهل | Ignore','callback_data':f'li:{cid}:{target}:{stamp}'}]]})
+        elif mode=='auto':
+            result=self.ban_departure(cid,owner,target,'auto',stamp)
+            self.notify(r,f'🚪 Auto leaver ban | حظر المغادرين التلقائي\nUser ID: {target}\nResult: {result}\n/unban {cid} {target}')
+    def handle_callback(self,cb):
+        uid=cb.get('from',{}).get('id')
+        chat=cb.get('message',{}).get('chat',{})
+        if chat.get('type')!='private' or chat.get('id')!=uid: return
+        data=cb.get('data','')
+        try:
+            action,cid,target,stamp=data.split(':')
+            cid,target,stamp=map(int,(cid,target,stamp))
+            if action not in ('lb','li') or not self.authorized(cid,uid):
+                raise ValueError()
+            d=self.store.departure(cid,target)
+            if self.store.leaver_mode(cid)[0]!='manual' or d!=(stamp,'pending') or time.time()-stamp>86400:
+                raise ValueError()
+            if action=='li':
+                self.store.departure_state(cid,target,'ignored')
+                result='ignored'
+            else:
+                result=self.ban_departure(cid,uid,target,'manual',stamp)
+            self.api.call('answerCallbackQuery',callback_query_id=cb['id'],text=result)
+            self.api.send(uid,f'النتيجة | Result: {result}\nUser ID: {target}')
+        except (ValueError,APIError):
+            self.api.call('answerCallbackQuery',callback_query_id=cb['id'],text='Expired or unauthorized',show_alert=True)
     def handle(self,u):
+        if 'callback_query' in u: return self.handle_callback(u['callback_query'])
         if 'my_chat_member' in u:
             e=u['my_chat_member']; ch=e['chat']
             if ch.get('type')!='channel': return
@@ -162,6 +255,8 @@ class Guardian:
             e=u['chat_member']; ch=e['chat']
             if ch.get('type')!='channel': return
             old,new=e['old_chat_member'],e['new_chat_member']
+            r=self.store.channel(ch['id'])
+            self.handle_departure(e,r)
             if admin_change(old,new):
                 r=self.store.channel(ch['id'])
                 if not r or not r[3]: return
@@ -190,7 +285,7 @@ class Guardian:
         cmd=parts[0].split('@')[0].lower()
         try:
             if cmd in ('/start','/help'):
-                self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Read-only channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\nلا حذف أو حظر تلقائي | No automatic deletion or bans.\nSecurity monitoring is not an account takeover guarantee.')
+                self.api.send(uid,'🛡️ Elle Guardian\nمراقبة أمن القنوات | Channel security\nأضف البوت مشرفاً ثم اربط القناة من حساب المالك فقط.\nAdd bot as admin and link from the channel owner account.\n/link @channel or -100…\n/channels\n/audit CHANNEL_ID\n/links CHANNEL_ID on|off\n/posts CHANNEL_ID on|off\n/allow CHANNEL_ID example.com\n/deny CHANNEL_ID example.com\n/unlink CHANNEL_ID\n/leavers CHANNEL_ID off|manual|auto\n/leavers CHANNEL_ID auto confirm (permanent bans)\n/leaverlist CHANNEL_ID\n/unban CHANNEL_ID USER_ID\nحظر المغادرين اختياري ومعطل افتراضياً | Leaver bans off by default.\nSecurity monitoring is not an account takeover guarantee.')
                 return
             if cmd=='/channels':
                 self.api.send(uid,'\n'.join(f'{cid}: {title} ({"active" if active else "paused"})' for cid,title,active in self.store.channels(uid)) or 'لا قنوات | No channels')
@@ -212,6 +307,43 @@ class Guardian:
                 if r and r[1]==uid: self.store.disable(cid)
                 self.api.send(uid,'تم إيقاف الربط | Monitoring disabled.')
                 return
+            if cmd in ('/leavers','/leaverlist','/unban') and len(parts)>=2:
+                cid=int(parts[1])
+                if not self.authorized(cid,uid):
+                    self.api.send(uid,'غير مصرح | Owner authorization required.')
+                    return
+                if cmd=='/leavers':
+                    if len(parts)==2:
+                        self.api.send(uid,'Mode: '+self.store.leaver_mode(cid)[0]+'\n/leavers CHANNEL_ID off|manual|auto')
+                        return
+                    mode=parts[2]
+                    if mode not in ('off','manual','auto'): raise ValueError()
+                    if mode=='auto' and parts[3:]!=['confirm']:
+                        self.api.send(uid,f'⚠️ هذا يمنع المغادرين طوعاً من العودة حتى رفع الحظر. | Permanently bans voluntary leavers until unbanned.\nTo enable: /leavers {cid} auto confirm')
+                        return
+                    if mode!='auto' and len(parts)!=3: raise ValueError()
+                    if mode!='off' and not self.can_ban(cid):
+                        self.api.send(uid,'امنح البوت صلاحية حظر المستخدمين | Bot needs ban permission.')
+                        return
+                    self.store.set_leaver_mode(cid,mode)
+                    self.api.send(uid,'تم ضبط وضع حظر المغادرين | Leaver ban mode: '+mode)
+                    return
+                if cmd=='/leaverlist' and len(parts)==2:
+                    rows=self.store.pending_departures(cid)
+                    self.api.send(uid,'Pending (24h) | المغادرون بانتظار المراجعة:\n'+'\n'.join(str(x[0]) for x in rows) if rows else 'لا طلبات | No pending departures.')
+                    return
+                if cmd=='/unban' and len(parts)==3:
+                    target=int(parts[2])
+                    if target<=0 or not self.can_ban(cid): raise ValueError()
+                    d=self.store.departure(cid,target)
+                    if not d or d[1] not in ('banned','attempted'):
+                        self.api.send(uid,'هذا الحساب ليس ضمن حالات حظر المغادرين المسجلة | No recorded leaver ban.')
+                        return
+                    result=self.api.call('unbanChatMember',chat_id=cid,user_id=target,only_if_banned=True)
+                    if result is True: self.store.departure_state(cid,target,'unbanned')
+                    self.api.send(uid,'رفع الحظر | Unban: '+str(result))
+                    return
+                raise ValueError()
             if cmd in ('/audit','/links','/posts','/allow','/deny') and len(parts)>=2:
                 cid=int(parts[1])
                 if not self.authorized(cid,uid):
@@ -258,7 +390,7 @@ def main():
     logging.info('Elle Guardian started: @%s',me['username'])
     while True:
         try:
-            for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post']):
+            for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
                 try: bot.handle(u)
                 except Exception as exc: logging.warning('Event failed: %s',type(exc).__name__)
                 store.save_offset(u['update_id']+1)
