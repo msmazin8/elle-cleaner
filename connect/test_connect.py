@@ -69,3 +69,28 @@ class DeskTests(unittest.TestCase):
     def test_offset(self):
         self.s.save_offset(123)
         self.assertEqual(self.s.offset(),123)
+
+class StorageTests(unittest.TestCase):
+    def test_snapshot_contains_ticket_and_offset(self):
+        import tempfile
+        import sqlite3
+        from pathlib import Path
+        from connect import BucketStorage
+        with tempfile.TemporaryDirectory() as d:
+            p=Path(d)/'db.sqlite3'
+            store=Store(p)
+            store.choose(5,'support')
+            tid,_=store.ticket(5)
+            store.route(55,tid)
+            store.save_offset(101)
+            storage=BucketStorage.__new__(BucketStorage)
+            storage.bucket='private'
+            storage.client=Mock()
+            def inspect(path,bucket,key):
+                with sqlite3.connect(path) as db:
+                    self.assertEqual(db.execute('select ticket from routes where mid=55').fetchone()[0],tid)
+                    self.assertEqual(db.execute("select value from config where key='offset'").fetchone()[0],'101')
+            storage.client.upload_file.side_effect=inspect
+            storage.save(store,p)
+            storage.client.upload_file.assert_called_once()
+            store.db.close()
