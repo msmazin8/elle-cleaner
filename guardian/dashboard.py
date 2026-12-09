@@ -26,6 +26,54 @@ class Dashboard:
         kw={'link_preview_options':{'is_disabled':True}}
         if rows: kw['reply_markup']={'inline_keyboard':rows}
         self.a.send(uid,text,**kw)
+    def guide(self,uid,topic=None):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        sections={
+            'start':('🚀 البدء وإضافة القنوات','🚀 Getting started',
+                '١. افتح قناتك ← إدارة القناة ← المشرفون.\n٢. أضف @ElleGuardianBot مشرفاً.\n٣. من البوت اختر إضافة قناة وأرسل اسمها @username أو رقمها -100…\n٤. افتح قنواتي واختر القناة. الربط متاح للمالك فقط.',
+                '1. Open your channel → Manage channel → Administrators.\n2. Add @ElleGuardianBot as an admin.\n3. In the bot, tap Add channel and send @username or its -100… ID.\n4. Open My channels and choose it. Only the owner can link.', 'link'),
+            'permissions':('🛡️ صلاحيات الحماية','🛡️ Permissions',
+                'امنح البوت صفة مشرف. للمراقبة لا يحتاج صلاحيات النشر أو حذف المنشورات أو ترقية المشرفين. لحظر المغادرين امنحه صلاحية حظر المستخدمين. استخدم أقل صلاحيات ممكنة. فعّل التحقق بخطوتين لحسابك.',
+                'Make the bot an administrator. Monitoring does not need posting, deletion or promotion rights. Leaver bans require the ban/restrict users permission. Grant only necessary permissions and enable two-step verification on your own account.', 'channels'),
+            'leavers':('🚪 حظر المغادرين','🚪 Leaver protection',
+                'قنواتي ← اختر القناة ← حظر المغادرين.\n👤 يدوي: يصلك إشعار مع حظر أو تجاهل. الطلب صالح ٢٤ ساعة.\n⚡ تلقائي: يمنع المغادر طوعاً من العودة بعد تأكيدك تفعيل الوضع.\n🔕 إيقاف: لا حظر جديد.\nالمشرفون والبوتات مستثنون. لا أثر رجعي. أبلغ أعضاء القناة قبل تفعيل الحظر التلقائي.',
+                'My channels → choose channel → Leaver protection.\n👤 Manual: Ban or Ignore each alert within 24 hours.\n⚡ Automatic: voluntarily departing members are banned after you confirm the mode.\n🔕 Off: no new bans.\nAdmins and bots are excluded. No retroactive bans. Inform members before enabling automatic mode.', 'channels'),
+            'links':('🔗 مراقبة الروابط','🔗 Link monitoring',
+                'قنواتي ← اختر القناة ← مراقبة الروابط ← تفعيل.\nاعتمد النطاقات التي تثق بها مثل example.com. سيصلك تنبيه عند ظهور نطاق غير معتمد. التنبيه ليس إثباتاً أن الرابط ضار، ولا يحذفه البوت.',
+                'My channels → select channel → Link monitoring → Turn on.\nAllow trusted domains such as example.com. Unapproved domains trigger alerts, not a malware verdict or automatic deletion.', 'channels'),
+            'posts':('📝 مراقبة المنشورات','📝 Post monitoring',
+                'قنواتي ← اختر القناة ← المنشورات ← تفعيل.\nيرسل البوت تنبيهات المنشورات الجديدة والمعدلة. لا يوفر Telegram Bot API إشعاراً عاماً لكل حذف منشور.',
+                'My channels → select channel → Posts → Turn on.\nGet new and edited post alerts. Telegram Bot API does not provide a general event for every deleted channel post.', 'channels'),
+            'admins':('👮 مراقبة المشرفين','👮 Admin monitoring',
+                'تعمل المراقبة بعد الربط. افتح تدقيق المشرفين لرؤية الصلاحيات الحالية. يصلك تنبيه للتغييرات التي يتيحها تليجرام. عند فقدان البوت صفة مشرف تتوقف المراقبة؛ أعد إضافته وربطه.',
+                'Monitoring starts when linked. Open Admin audit to review current rights. Alerts cover changes Telegram delivers. If the bot loses admin status, monitoring stops; add and re-link it.', 'channels'),
+            'unban':('🔓 رفع الحظر','🔓 Unban',
+                'قنواتي ← اختر القناة ← حظر المغادرين ← رفع الحظر. اختر الحساب ثم أكد. تعرض القائمة أحدث الحالات المسجلة. يمكنك أيضاً استخدام /unban CHANNEL_ID USER_ID لحالة مسجلة. رفع الحظر لا يعيد العضو تلقائياً.',
+                'My channels → select channel → Leaver protection → Unban. Choose an account and confirm. The list shows recent recorded cases. /unban CHANNEL_ID USER_ID works for a recorded case. Unbanning does not automatically rejoin the user.', 'channels'),
+            'faq':('❓ الأسئلة الشائعة','❓ FAQ',
+                'هل يمنع الاختراق؟ لا، هو للمراقبة والتنبيه وإدارة الحظر الاختياري.\nلماذا لم يصل تنبيه؟ تحقق من الربط والصلاحيات؛ قد لا يتيح تليجرام كل الأحداث.\nهل يدعم عدة قنوات؟ نعم، حتى عشر قنوات لكل مالك.\nهل إيقاف الحماية يرفع الحظر السابق؟ لا.',
+                'Does it stop account takeover? No: monitoring, alerts and optional leaver bans.\nMissing alert? Check linking and permissions; Telegram may not deliver every event.\nMultiple channels? Yes, up to ten per owner.\nDoes turning off protection lift existing bans? No.', 'channels'),
+            'support':('💬 الدعم الفني','💬 Support',
+                'تواصل مع Elle Connect. اذكر المشكلة والخطوات التي اتبعتها ورسالة الخطأ. لا ترسل توكنات أو كلمات مرور أو رموز تحقق.',
+                'Contact Elle Connect with the issue, steps taken and error message. Never share tokens, passwords or verification codes.', None)
+        }
+        if topic not in sections:
+            rows=[[button(t(v[0],v[1]),'ui:guide:'+k)] for k,v in sections.items()]
+            rows.append([self.home_button(uid)])
+            return self.send(uid,t('📘 دليل Elle Guardian\nاختر القسم الذي تحتاجه.','📘 Elle Guardian guide\nChoose a topic.'),rows)
+        ar,en,body_ar,body_en,dest=sections[topic]
+        rows=[]
+        if dest: rows.append([button(t('▶️ انتقل للإعدادات','▶️ Open settings'),'ui:'+dest)])
+        else: rows.append([url(t('💬 تواصل مع الدعم','💬 Contact support'),SUPPORT)])
+        rows.extend([[button(t('↩️ أقسام الدليل','↩️ Guide topics'),'ui:guide')],[self.home_button(uid)]])
+        self.send(uid,t(ar,en)+'\n\n'+t(body_ar,body_en),rows)
+    def subscription(self,uid):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        self.send(uid,t('🔐 للمتابعة، اشترك في القناة الرسمية Elle Bots ثم اضغط تحقق. إذا كنت مالك قناة مرتبطة، تظل خيارات الإيقاف ورفع الحظر متاحة.','🔐 Join the official Elle Bots channel and tap Verify. Linked channel owners can still disable protection and lift bans.'),[
+            [url(t('📢 اشترك في القناة','📢 Join channel'),CHANNEL)],
+            [button(t('✅ تحقق من الاشتراك','✅ Verify subscription'),'ui:verify')],
+            [button(t('📘 دليل الاستخدام','📘 Guide'),'ui:guide'),url(t('💬 الدعم الفني','💬 Support'),SUPPORT)],
+            [button(t('⚙️ إدارة الحماية الحالية','⚙️ Existing protection'),'ui:channels')]])
     def home_button(self,uid):
         return button(self.tr(uid,'🏠 الرئيسية','🏠 Home'),'ui:home')
     def channel_button(self,uid,cid):
@@ -33,6 +81,7 @@ class Dashboard:
     def home(self,uid):
         self.inputs.pop(uid,None)
         if not self.lang(uid): return self.language(uid)
+        if not self.g.subscribed(uid): return self.subscription(uid)
         t=lambda ar,en:self.tr(uid,ar,en)
         n=sum(bool(row[2]) for row in self.s.channels(uid))
         self.send(uid,t(f'🛡️ Elle Guardian\nمركز حماية القنوات\n\nالقنوات النشطة: {n}\nاختر الخدمة التي تحتاجها.',f'🛡️ Elle Guardian\nChannel protection center\n\nActive channels: {n}\nChoose a service.'),[
@@ -107,8 +156,14 @@ class Dashboard:
             self.begin(uid,action,cid)
             return True
         if action=='link':
+            if not self.g.subscribed(uid):
+                self.subscription(uid)
+                return True
             cmd='/link '+text
         else:
+            if not self.g.subscribed(uid):
+                self.subscription(uid)
+                return True
             if not self.g.authorized(cid,uid):
                 self.home(uid)
                 return True
@@ -147,15 +202,20 @@ class Dashboard:
         if action=='language': return self.language(uid)
         if action in ('home','cancel'): return self.home(uid)
         if action=='channels': return self.channels(uid)
-        if action=='link': return self.begin(uid,'link')
-        if action=='guide':
-            return self.send(uid,t('📘 أضف البوت مشرفاً، اربط قناتك من حساب المالك ثم اختر الحماية. مراقبة المشرفين تعمل عند الربط. حظر المغادرين اختياري ويحتاج صلاحية حظر المستخدمين. لا يمكن للبوت منع كل اختراقات الحساب أو اكتشاف كل الأحداث.','📘 Add the bot as admin, link from the owner account, then choose your settings. Admin alerts are on after linking. Leaver bans are optional and require ban permission. The bot cannot prevent every account takeover or detect every event.'),[[button(t('➕ إضافة قناة','➕ Add channel'),'ui:link')],[self.home_button(uid)]])
+        if action=='link':
+            if not self.g.subscribed(uid): return self.subscription(uid)
+            return self.begin(uid,'link')
+        if action=='guide': return self.guide(uid,parts[2] if len(parts)==3 else None)
+        if action=='verify':
+            if self.g.subscribed(uid): return self.home(uid)
+            return self.subscription(uid)
         if action=='confirm':
             record=self.confirmations.pop(uid,None)
             if not record or len(parts)!=3 or record[0]!=parts[2] or time.time()>record[4]:
                 return self.send(uid,t('انتهت صلاحية التأكيد.','Confirmation expired.'),[[self.home_button(uid)]])
             _,cid,kind,target,_=record
             if not self.g.authorized(cid,uid): return self.home(uid)
+            if kind=='auto' and not self.g.subscribed(uid): return self.subscription(uid)
             if kind=='auto':
                 if not self.g.can_ban(cid): return self.send(uid,t('امنح البوت صلاحية حظر المستخدمين.','Grant the bot ban permission.'),[[self.channel_button(uid,cid)]])
                 self.s.set_leaver_mode(cid,'auto')
@@ -177,10 +237,12 @@ class Dashboard:
         if action=='channel': return self.channel(uid,cid)
         if not self.g.authorized(cid,uid):
             return self.send(uid,t('غير مصرح.','Unauthorized.'),[[self.home_button(uid)]])
+        if action not in ('leavers','bans','unban','unlink','mode','toggle','links','posts') and not self.g.subscribed(uid): return self.subscription(uid)
         if action=='leavers': return self.leavers(uid,cid)
         if action=='mode' and len(parts)==4:
             mode=parts[3]
             if mode not in ('auto','manual','off'):return self.leavers(uid,cid)
+            if mode!='off' and not self.g.subscribed(uid):return self.subscription(uid)
             if mode!='off' and not self.g.can_ban(cid):
                 return self.send(uid,t('امنح البوت صلاحية حظر المستخدمين.','Grant the bot ban permission.'),[[self.channel_button(uid,cid)]])
             if mode=='auto':return self.confirm(uid,cid,'auto')
@@ -209,7 +271,9 @@ class Dashboard:
         if action=='toggle' and len(parts)==4 and parts[3] in ('links','posts'):
             key=parts[3]
             r=self.s.channel(cid)
-            self.s.mode(cid,key,not r[4 if key=='links' else 5])
+            on=not r[4 if key=='links' else 5]
+            if on and not self.g.subscribed(uid):return self.subscription(uid)
+            self.s.mode(cid,key,on)
             return self.channel(uid,cid)
         if action=='audit':
             admins=self.a.call('getChatAdministrators',chat_id=cid,return_bots=True)
