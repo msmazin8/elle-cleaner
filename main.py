@@ -20,6 +20,13 @@ logging.basicConfig(level=logging.INFO)
 logging.getLogger('telethon').setLevel(logging.WARNING)
 log = logging.getLogger('elle')
 
+GUIDE_CAPTIONS = [
+    "🤖 Meet Elle Cleaner V2.1\n\nبوت ذكي لاكتشاف الحسابات المحذوفة والمصنفة من Telegram كمزيفة أو احتيالية، ومراجعتها قبل التنظيف.\n\nDetect deleted accounts and accounts flagged as fake or scam by Telegram, then review before cleanup.\n\n🆓 مجاني | Free\n🔓 مفتوح المصدر | Open Source\n🌐 عربي وإنجليزي | Arabic & English\n\n💜 Elle Bots\nhttps://t.me/elle_msz8",
+    "🔗 Step 01 | ربط القناة\n\nأضف البوت مشرفاً في قناتك مع صلاحية الحظر. افتح البوت واضغط /start ثم استخدم /add @channel لربط القناة.\n\nAdd the bot as an admin with ban permissions, start it and link your channel using /add @channel.\n\n💜 Elle Bots\nhttps://t.me/elle_msz8",
+    "🔍 Step 02 | فحص الحسابات\n\nاستخدم /scan لاختيار 100 أو 250 أو 500 أو 1000 حساب متاح، أو /scan 501-1000 لنطاق مخصص. التغطية تعتمد على Telegram.\n\nChoose a scan size or a custom range. Coverage depends on Telegram. No bans during scanning.\n\n💜 Elle Bots\nhttps://t.me/elle_msz8",
+    "🛡️ Step 03 | التنظيف الآمن\n\nاستخدم /review لمراجعة المرشحين، ثم أكد الحظر أو ألغِه. لا يوجد حظر تلقائي. /daily on للفحص اليومي الاختياري.\n\nReview candidates before confirming or cancelling bans. No automatic bans. Optional daily scans: /daily on.\n\n💜 Elle Bots\nhttps://t.me/elle_msz8"
+]
+
 class Store:
     def __init__(self, path):
         self.db = sqlite3.connect(path)
@@ -104,6 +111,7 @@ class Cleaner:
         self.join_url='https://t.me/elle_msz8'
         self.required_peer=None
         self.membership_ready=False
+        self.publishing=False
 
     def allowed(self,uid):
         return uid==self.owner or (self.public and not self.store.blocked(uid))
@@ -154,6 +162,27 @@ class Cleaner:
         self.pending.pop(uid,None)
         if notify: await self.subscription_prompt(uid,status)
         return False
+    async def publish_guide_photo(self,uid,photo):
+        if uid!=self.owner or not self.publishing: return
+        ids=[int(i) for i in self.store.setting('publish_guide_ids').split(',') if i]
+        if len(ids)>=4:
+            self.publishing=False
+            await self.send(uid,'تم نشر الدليل مسبقاً.')
+            return
+        channel=await self.client.get_input_entity('@elle_msz8')
+        p=(await self.client(functions.channels.GetParticipantRequest(channel,types.InputPeerSelf()))).participant
+        if not (isinstance(p,types.ChannelParticipantCreator) or (isinstance(p,types.ChannelParticipantAdmin) and getattr(p.admin_rights,'post_messages',False))):
+            raise PermissionError('امنح البوت صلاحية نشر الرسائل في Elle Bots.')
+        msg=await self.client.send_file(channel,photo,caption=GUIDE_CAPTIONS[len(ids)],parse_mode=None)
+        ids.append(msg.id)
+        self.store.set_setting('publish_guide_ids',','.join(map(str,ids)))
+        log.info('Guide photo published: %s/4, message=%s',len(ids),msg.id)
+        if len(ids)==4:
+            self.store.set_setting('guide_ids',','.join(map(str,ids)))
+            self.publishing=False
+            await self.send(uid,'✅ تم نشر الصور الأربع في Elle Bots وربطها بدليل الاستخدام تلقائياً.\n'+'\n'.join(f'https://t.me/elle_msz8/{i}' for i in ids))
+        else:
+            await self.send(uid,f'✅ تم نشر الصورة {len(ids)}/4. أرسل الصورة التالية.')
     async def guide(self,uid):
         ids=self.store.setting('guide_ids')
         if ids and self.required_channel:
@@ -341,10 +370,19 @@ class Cleaner:
         async def on_message(event):
             uid=event.sender_id
             if not event.is_private or not uid or uid<=0 or not self.allowed(uid): return
+            if uid==self.owner and self.publishing and event.photo:
+                async with self.lock:
+                    try:
+                        await self.publish_guide_photo(uid,event.photo)
+                    except Exception as exc:
+                        self.publishing=False
+                        log.warning('Guide publishing stopped: %s',type(exc).__name__)
+                        await self.send(uid,'تعذر النشر؛ راجع صلاحيات البوت والمنشورات بالقناة قبل إعادة /publishguide.')
+                return
             parts=(event.raw_text or '').strip().split(maxsplit=1)
             if not parts: return
             cmd=parts[0].split('@')[0].lower(); arg=parts[1].strip() if len(parts)>1 else ''
-            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily','/guide','/setguide'): return
+            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily','/guide','/setguide','/publishguide'): return
             if self.lock.locked(): return await self.send(uid,'Busy / عملية جارية، حاول لاحقاً')
             async with self.lock:
                 self.prune()
@@ -356,6 +394,17 @@ class Cleaner:
                         else: await self.help(uid)
                     elif cmd=='/help': await self.help(uid)
                     elif cmd=='/guide': await self.guide(uid)
+                    elif cmd=='/publishguide':
+                        if uid!=self.owner: raise PermissionError('Unauthorized')
+                        ids=[i for i in self.store.setting('publish_guide_ids').split(',') if i]
+                        if arg=='cancel':
+                            self.publishing=False
+                            await self.send(uid,'تم إيقاف النشر.')
+                        elif len(ids)>=4:
+                            await self.send(uid,'تم نشر الدليل بالفعل.')
+                        else:
+                            self.publishing=True
+                            await self.send(uid,f'أرسل الصورة رقم {len(ids)+1} من 4 كصورة عادية. سيتم نشرها مباشرة في Elle Bots مع الوصف الجاهز. أرسل الصور واحدة تلو الأخرى بعد تأكيد البوت.')
                     elif cmd=='/setguide':
                         if uid!=self.owner: raise PermissionError('Unauthorized')
                         refs=arg.split()
