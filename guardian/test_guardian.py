@@ -49,3 +49,80 @@ class GuardianTests(unittest.TestCase):
         self.s.register(-10012345,2,'New')
         self.assertEqual(self.s.domains(-10012345),[])
         self.assertFalse(self.s.channel(-10012345)[4])
+
+
+class LeaverTests(unittest.TestCase):
+    def setUp(self):
+        import time
+        self.now=int(time.time())
+        self.cid=-10012345
+        self.s=Store(':memory:')
+        self.s.register(self.cid,1,'Test')
+        self.a=Mock()
+        self.g=Guardian(self.a,self.s,99)
+        self.target_status='left'
+        self.restrict=True
+        def api(method,**kw):
+            if method=='getChatMember':
+                uid=kw['user_id']
+                return {'status':'administrator' if uid==99 else 'creator' if uid==1 else self.target_status,'can_restrict_members':self.restrict,'user':{'id':uid,'is_bot':uid==99}}
+            return True
+        self.a.call.side_effect=api
+    def tearDown(self):
+        self.s.db.close()
+    def event(self,actor=2,old='member',new='left',stamp=None,target=2):
+        return {'chat_member':{'chat':{'id':self.cid,'type':'channel'},'date':self.now if stamp is None else stamp,'from':{'id':actor},'old_chat_member':{'status':old,'user':{'id':target}},'new_chat_member':{'status':new,'user':{'id':target}}}}
+    def calls(self,method):
+        return [x for x in self.a.call.call_args_list if x.args and x.args[0]==method]
+    def mode(self,mode):
+        self.s.set_leaver_mode(self.cid,mode)
+        self.now=self.s.leaver_mode(self.cid)[1]
+    def test_off(self):
+        self.g.handle(self.event())
+        self.assertEqual(self.calls('banChatMember'),[])
+        self.assertIsNone(self.s.departure(self.cid,2))
+    def test_auto_and_duplicate(self):
+        self.mode('auto')
+        self.g.handle(self.event())
+        self.g.handle(self.event())
+        self.assertEqual(len(self.calls('banChatMember')),1)
+        self.assertEqual(self.s.departure(self.cid,2)[1],'banned')
+    def test_admin_removal_not_voluntary(self):
+        self.mode('auto')
+        self.g.handle(self.event(actor=1))
+        self.g.handle(self.event(new='kicked'))
+        self.assertFalse(self.calls('banChatMember'))
+    def test_admin_protection(self):
+        self.mode('auto')
+        self.g.handle(self.event(old='administrator'))
+        self.assertFalse(self.calls('banChatMember'))
+    def test_manual_requires_owner_confirmation(self):
+        self.mode('manual')
+        self.g.handle(self.event())
+        self.assertFalse(self.calls('banChatMember'))
+        data=f'lb:{self.cid}:2:{self.now}'
+        self.g.handle({'callback_query':{'id':'a','from':{'id':3},'message':{'chat':{'id':3,'type':'private'}},'data':data}})
+        self.assertFalse(self.calls('banChatMember'))
+        self.g.handle({'callback_query':{'id':'b','from':{'id':1},'message':{'chat':{'id':1,'type':'private'}},'data':data}})
+        self.assertEqual(len(self.calls('banChatMember')),1)
+    def test_rejoined_before_confirmation(self):
+        self.mode('manual')
+        self.g.handle(self.event())
+        self.g.handle(self.event(old='left',new='member',stamp=self.now+1))
+        self.assertEqual(self.s.departure(self.cid,2)[1],'rejoined')
+        self.assertEqual(self.g.ban_departure(self.cid,1,2,'manual',self.now),'no_pending')
+        self.assertFalse(self.calls('banChatMember'))
+    def test_permissions_missing(self):
+        self.mode('auto')
+        self.restrict=False
+        self.g.handle(self.event())
+        self.assertFalse(self.calls('banChatMember'))
+    def test_mode_change_cancels_pending(self):
+        self.mode('manual')
+        self.g.handle(self.event())
+        self.s.set_leaver_mode(self.cid,'off')
+        self.assertEqual(self.s.departure(self.cid,2)[1],'cancelled')
+    def test_stale_event(self):
+        self.mode('auto')
+        self.g.handle(self.event(stamp=self.now-600))
+        self.assertFalse(self.calls('banChatMember'))
