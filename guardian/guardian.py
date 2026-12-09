@@ -368,8 +368,9 @@ class Guardian:
                 # Never broadcast raw URLs or identifiers. Ignore Guardian's own posts to prevent loops.
                 # Channel posts may not expose the bot sender; suppress all posts matching our fixed prefix.
                 if (msg.get('text') or msg.get('caption') or '').startswith('🛡️ Elle Guardian\n\n'): return
-                # Post alerts are private-only: posting an alert for each post creates noise/feedback.
-                if self.store.notification_route(r[0])[0] in ('private','both'):self.notify(r,private)
+                public=t('📝 تم رصد نشاط جديد في منشورات القناة.','📝 Channel post activity detected.')
+                if unknown:public=t('🔗 تم رصد رابط غير معتمد. ستراجعه الإدارة.','🔗 An unapproved link was detected. Administrators can review it.')
+                self.notify(r,private,public)
             return
         msg=u.get('message',{})
         if msg.get('chat',{}).get('type')!='private': return
