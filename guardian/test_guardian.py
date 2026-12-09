@@ -63,6 +63,7 @@ class LeaverTests(unittest.TestCase):
         self.target_status='left'
         self.restrict=True
         def api(method,**kw):
+            if method=='getChat': return {'type':'channel'}
             if method=='getChatMember':
                 uid=kw['user_id']
                 return {'status':'administrator' if uid==99 else 'creator' if uid==1 else self.target_status,'can_restrict_members':self.restrict,'user':{'id':uid,'is_bot':uid==99}}
