@@ -78,16 +78,27 @@ class Dashboard:
         return button(self.tr(uid,'🏠 الرئيسية','🏠 Home'),'ui:home')
     def channel_button(self,uid,cid):
         return button(self.tr(uid,'↩️ لوحة القناة','↩️ Channel dashboard'),f'ui:channel:{cid}')
-    def home(self,uid):
+    def home(self,uid,edit_mid=None,verified=False):
         self.inputs.pop(uid,None)
         if not self.lang(uid): return self.language(uid)
-        if not self.g.subscribed(uid): return self.subscription(uid)
+        if not verified and not self.g.subscribed(uid): return self.subscription(uid)
         t=lambda ar,en:self.tr(uid,ar,en)
         n=sum(bool(row[2]) for row in self.s.channels(uid))
-        self.send(uid,t(f'🛡️ Elle Guardian\nمركز حماية القنوات\n\nالقنوات النشطة: {n}\nاختر الخدمة التي تحتاجها.',f'🛡️ Elle Guardian\nChannel protection center\n\nActive channels: {n}\nChoose a service.'),[
+        text=t(f'🛡️ Elle Guardian\nمركز حماية القنوات\n\nالقنوات النشطة: {n}\nاختر الخدمة التي تحتاجها.',f'🛡️ Elle Guardian\nChannel protection center\n\nActive channels: {n}\nChoose a service.')
+        rows=[
             [button(t('📢 قنواتي','📢 My channels'),'ui:channels'),button(t('➕ إضافة قناة','➕ Add channel'),'ui:link')],
             [button(t('📘 دليل الاستخدام','📘 How to use'),'ui:guide'),button(t('🌐 اللغة','🌐 Language'),'ui:language')],
-            [url(t('💬 الدعم الفني','💬 Support'),SUPPORT),url(t('💜 القناة الرسمية','💜 Official channel'),CHANNEL)]])
+            [url(t('💬 الدعم الفني','💬 Support'),SUPPORT),url(t('💜 القناة الرسمية','💜 Official channel'),CHANNEL)]]
+        if edit_mid is not None:
+            # Replace the subscription prompt rather than leaving obsolete buttons.
+            try:
+                self.a.call('editMessageText',chat_id=uid,message_id=edit_mid,text=text,reply_markup={'inline_keyboard':rows},link_preview_options={'is_disabled':True})
+                return
+            except Exception:
+                # Even if editing the text fails, try to remove the old keyboard.
+                try: self.a.call('editMessageReplyMarkup',chat_id=uid,message_id=edit_mid,reply_markup={'inline_keyboard':[]})
+                except Exception: pass
+        self.send(uid,text,rows)
     def channels(self,uid):
         t=lambda ar,en:self.tr(uid,ar,en)
         rows=[]
@@ -186,6 +197,70 @@ class Dashboard:
             'unlink':t('إيقاف المراقبة؟ لن يرفع الحظر السابق.','Stop monitoring? Existing bans will remain.'),
             'unban':t(f'رفع الحظر عن {target}؟',f'Unban {target}?')}
         self.send(uid,prompts[action],[[button(t('✅ تأكيد','✅ Confirm'),f'ui:confirm:{token}'),button(t('❌ إلغاء','❌ Cancel'),f'ui:channel:{cid}')]])
+    def admin_kind(self,uid,member):
+        u=member.get('user',{})
+        if member.get('status')=='creator': return self.tr(uid,'👑 المالك','👑 Owner')
+        if u.get('is_bot') is True: return self.tr(uid,'🤖 بوت مشرف','🤖 Bot admin')
+        if u.get('is_bot') is False: return self.tr(uid,'👤 مشرف بشري','👤 Human admin')
+        return self.tr(uid,'👮 مشرف (نوع غير محدد)','👮 Admin (type unknown)')
+    def admin_name(self,member):
+        u=member.get('user',{})
+        return ('@'+u['username']) if u.get('username') else (' '.join(str(u.get(k,'')) for k in ('first_name','last_name')).strip() or str(u.get('id','?')))
+    def admin_audit(self,uid,cid,page=0):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        admins=self.a.call('getChatAdministrators',chat_id=cid,return_bots=True)
+        admins=sorted(admins,key=lambda a:(a.get('status')!='creator',a.get('user',{}).get('is_bot') is True,self.admin_name(a).casefold()))
+        human=sum(a.get('user',{}).get('is_bot') is False and a.get('status')!='creator' for a in admins)
+        bots=sum(a.get('user',{}).get('is_bot') is True for a in admins)
+        pages=max(1,(len(admins)+7)//8);page=max(0,min(page,pages-1))
+        rows=[]
+        for a in admins[page*8:page*8+8]:
+            target=a['user']['id']
+            rows.append([button(self.admin_kind(uid,a)+' · '+self.admin_name(a)[:32],f'ui:admin:{cid}:{target}:{page}')])
+        nav=[]
+        if page>0:nav.append(button('◀️',f'ui:audit:{cid}:{page-1}'))
+        if page+1<pages:nav.append(button('▶️',f'ui:audit:{cid}:{page+1}'))
+        if nav:rows.append(nav)
+        rows.append([self.channel_button(uid,cid)])
+        self.send(uid,t(f'👮 تدقيق المشرفين\n\nإجمالي الحسابات: {len(admins)}\nالمشرفون البشريون (دون المالك): {human}\nالبوتات: {bots}\n\nاختر حساباً لعرض صلاحياته.\nصفحة {page+1}/{pages}',f'👮 Administrator audit\n\nTotal accounts: {len(admins)}\nHuman admins (excluding owner): {human}\nBots: {bots}\n\nChoose an account to inspect its permissions.\nPage {page+1}/{pages}'),rows)
+    def admin_detail(self,uid,cid,target,page=0):
+        t=lambda ar,en:self.tr(uid,ar,en)
+        admins=self.a.call('getChatAdministrators',chat_id=cid,return_bots=True)
+        a=next((x for x in admins if x.get('user',{}).get('id')==target),None)
+        back=[[button(t('↩️ المشرفون','↩️ Administrators'),f'ui:audit:{cid}:{page}')],[self.channel_button(uid,cid)]]
+        if not a:return self.send(uid,t('الحساب لم يعد ضمن المشرفين.','Account is no longer an administrator.'),back)
+        labels={
+            'can_manage_chat':('إدارة القناة','Manage channel'),
+            'can_change_info':('تغيير معلومات القناة','Change channel info'),
+            'can_post_messages':('نشر المنشورات','Publish posts'),
+            'can_edit_messages':('تعديل المنشورات','Edit posts'),
+            'can_delete_messages':('حذف المنشورات','Delete posts'),
+            'can_invite_users':('دعوة المستخدمين','Invite users'),
+            'can_restrict_members':('حظر وتقييد الأعضاء','Ban/restrict members'),
+            'can_promote_members':('تعيين وترقية المشرفين','Promote administrators'),
+            'can_manage_video_chats':('إدارة محادثات الفيديو والصوت','Manage video/voice chats'),
+            'can_manage_voice_chats':('إدارة المحادثات الصوتية','Manage voice chats'),
+            'can_post_stories':('نشر القصص','Post stories'),
+            'can_edit_stories':('تعديل القصص','Edit stories'),
+            'can_delete_stories':('حذف القصص','Delete stories'),
+            'can_manage_direct_messages':('إدارة الرسائل المباشرة','Manage direct messages'),
+            'can_send_welcome_messages':('إرسال رسائل الترحيب','Send welcome messages'),
+            'can_manage_topics':('إدارة المواضيع','Manage topics'),
+            'can_pin_messages':('تثبيت الرسائل','Pin messages'),
+            'is_anonymous':('إخفاء هوية المشرف','Anonymous admin')}
+        sensitive={'can_promote_members','can_change_info','can_delete_messages','can_restrict_members','can_edit_messages','can_manage_direct_messages'}
+        granted=[k for k,v in a.items() if v is True and (k.startswith('can_') or k=='is_anonymous')]
+        if 'can_manage_video_chats' in granted and 'can_manage_voice_chats' in granted:granted.remove('can_manage_voice_chats')
+        fmt=lambda k:t(*labels[k]) if k in labels else t('صلاحية إضافية: ','Additional permission: ')+k
+        lines=[('⚠️ ' if k in sensitive else '✅ ')+fmt(k) for k in sorted(granted,key=lambda k:(k not in sensitive,k))]
+        header=f'{self.admin_kind(uid,a)}\n{self.admin_name(a)}\nID: {target}'
+        if a.get('status')=='creator':
+            body=t('مالك القناة يمتلك صلاحيات المالك؛ لا تُعرض جميعها كحقول مستقلة.','The channel owner has owner privileges; not all are returned as separate fields.')
+        else:
+            body='\n'.join(lines) or t('لا توجد صلاحيات إضافية معروضة.','No additional permissions returned.')
+        if any(k in sensitive for k in granted):
+            body+='\n\n'+t('⚠️ صلاحيات حساسة: راجع الحاجة إليها. لا يعني ذلك أن الحساب خطر.','⚠️ Sensitive privileges: review whether needed. This does not mean the account is unsafe.')
+        self.send(uid,header+'\n\n'+body,back)
     def callback(self,cb):
         uid=cb.get('from',{}).get('id')
         chat=cb.get('message',{}).get('chat',{})
@@ -207,8 +282,9 @@ class Dashboard:
             return self.begin(uid,'link')
         if action=='guide': return self.guide(uid,parts[2] if len(parts)==3 else None)
         if action=='verify':
-            if self.g.subscribed(uid): return self.home(uid)
-            return self.subscription(uid)
+            if self.g.subscribed(uid):
+                return self.home(uid,edit_mid=cb.get('message',{}).get('message_id'),verified=True)
+            return self.send(uid,t('لم يتم التحقق بعد. تأكد من اشتراكك ثم اضغط تحقق مرة أخرى في الرسالة السابقة.','Not verified yet. Join the channel and tap Verify again on the previous message.'))
         if action=='confirm':
             record=self.confirmations.pop(uid,None)
             if not record or len(parts)!=3 or record[0]!=parts[2] or time.time()>record[4]:
@@ -275,16 +351,8 @@ class Dashboard:
             if on and not self.g.subscribed(uid):return self.subscription(uid)
             self.s.mode(cid,key,on)
             return self.channel(uid,cid)
-        if action=='audit':
-            admins=self.a.call('getChatAdministrators',chat_id=cid,return_bots=True)
-            lines=[]
-            for a in admins:
-                u=a['user']; name=u.get('username') or u.get('first_name') or str(u['id'])
-                rights=', '.join(k[4:] for k,v in a.items() if k.startswith('can_') and v is True)
-                lines.append(f'{name} ({u["id"]})\n{a["status"]}: {rights}')
-            out=t('👮 تدقيق المشرفين','👮 Admin audit')+'\n\n'+'\n\n'.join(lines)
-            for i in range(0,len(out),3500):self.send(uid,out[i:i+3500],[[self.channel_button(uid,cid)]] if i+3500>=len(out) else None)
-            return
+        if action=='audit': return self.admin_audit(uid,cid,int(parts[3]) if len(parts)==4 else 0)
+        if action=='admin' and len(parts)==5: return self.admin_detail(uid,cid,int(parts[3]),int(parts[4]))
         if action=='status':
             n=self.a.call('getChatMemberCount',chat_id=cid)
             ban=self.g.can_ban(cid)
