@@ -201,22 +201,27 @@ class Cleaner:
                 except (TypeError,ValueError): unavailable+=1
         subset=candidates[:self.batch]
         counts={f:sum(f in c[2] for c in candidates) for f in ('Deleted','Fake','Scam')}
-        report=(f'🔎 Elle Cleaner V2 • Scan\nChannel: {cid}\nRange / النطاق: {a}-{b}\n'
-                f'Advertised members / إجمالي معلن: {expected if expected is not None else "?"}\n'
-                f'Checked / المفحوصون: {scanned}/{b-a+1}\nProtected / محميون: {protected}\n'
-                f'Candidates / مرشحون: {len(candidates)}\nDeleted: {counts["Deleted"]} | Fake: {counts["Fake"]} | Scam: {counts["Scam"]}\n'
-                f'Unusable peers: {unavailable}\nTelegram order can change; coverage not guaranteed.\nلم يحظر أي حساب.')
+        total=expected if expected is not None else "?"
+        report=self.tr(uid,
+            f'🔎 Elle Cleaner V2 • تقرير الفحص\nالقناة: {cid}\nالنطاق: {a}-{b}\n'
+            f'إجمالي معلن: {total}\nالمفحوصون: {scanned}/{b-a+1}\nمحميون: {protected}\n'
+            f'مرشحون: {len(candidates)}\nDeleted: {counts["Deleted"]} | Fake: {counts["Fake"]} | Scam: {counts["Scam"]}\n'
+            f'معرفات غير قابلة للاستخدام: {unavailable}\nترتيب Telegram قد يتغير والتغطية غير مضمونة. لم يحظر أي حساب.',
+            f'🔎 Elle Cleaner V2 • Scan\nChannel: {cid}\nRange: {a}-{b}\n'
+            f'Advertised members: {total}\nChecked: {scanned}/{b-a+1}\nProtected: {protected}\n'
+            f'Candidates: {len(candidates)}\nDeleted: {counts["Deleted"]} | Fake: {counts["Fake"]} | Scam: {counts["Scam"]}\n'
+            f'Unusable peers: {unavailable}\nTelegram order may change; coverage not guaranteed. No accounts banned.')
         if subset:
             code=secrets.token_hex(12)
             self.pending[uid]=Approval(uid,cid,code,monotonic()+7200,subset,bounds)
-            report+=f'\nBatch / الدفعة: {len(subset)}. /review\nApproval expires after 2h.'
+            report+=self.tr(uid,f'\nالدفعة: {len(subset)}. /review\nالموافقة تنتهي بعد ساعتين.',f'\nBatch: {len(subset)}. /review\nApproval expires after 2h.')
             if self.allow_bans:
-                report+='\nConfirming bans these accounts from this channel until unbanned.'
-                yes=Button.inline('Confirm ban / تأكيد الحظر',data='yes:'+code)
-                buttons=[[yes,Button.inline('Cancel / إلغاء',data='no:'+code)]]
+                report+=self.tr(uid,'\nالموافقة تحظر الحسابات من هذه القناة حتى رفع الحظر.','\nConfirming bans these accounts from this channel until unbanned.')
+                yes=Button.inline(self.tr(uid,'تأكيد الحظر','Confirm ban'),data='yes:'+code)
+                buttons=[[yes,Button.inline(self.tr(uid,'إلغاء','Cancel'),data='no:'+code)]]
             else:
                 report+='\nPreview only / فحص تجريبي، الحظر معطل.'
-                buttons=[[Button.inline('Cancel / إلغاء',data='no:'+code)]]
+                buttons=[[Button.inline(self.tr(uid,'إلغاء','Cancel'),data='no:'+code)]]
             await self.send(uid,report,buttons=buttons)
         else: await self.send(uid,report)
 
