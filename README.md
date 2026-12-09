@@ -1,6 +1,6 @@
 # Elle Cleaner V2 beta
 
-Multi-user, multi-channel Telegram moderation tool. Preview-only by default. This branch is not production-ready.
+Multi-user, multi-channel Telegram moderation tool. Preview-only by default. Public beta: validate live Telegram access and report issues; coverage varies by channel.
 
 ## Commands
 - Add bot as channel admin with ban permission; send /add @channel privately. Numeric channel IDs require a resolvable cached entity.
@@ -10,6 +10,6 @@ Multi-user, multi-channel Telegram moderation tool. Preview-only by default. Thi
 - /admin shows aggregate stats to the platform owner. /block ID and /unblock ID manage access to the bot, not membership of Telegram channels.
 
 ## Deployment
-Keep PUBLIC_BETA=0 and ALLOW_BANS=0 for owner-only preview testing. Enable registration and bans separately only after end-to-end testing and explicit release approval. Use one replica and a private persistent /data volume for SQLite and the Telegram bot session. Do not run the same bot token in parallel with V1. Never commit secrets, databases or sessions. The old V1 registrations and scheduled scan are not migrated automatically. The owner must register a channel again in V2. Daily public scans are deferred.
+Keep PUBLIC_BETA=0 and ALLOW_BANS=0 for owner-only preview testing. Enable registration and bans separately only after end-to-end testing and explicit release approval. Use one replica and a private persistent /data volume for SQLite and the Telegram bot session. Do not run the same bot token in parallel with V1. Never commit secrets, databases or sessions. The old V1 registrations and scheduled scan are not migrated automatically. The owner must register a channel again in V2. Daily scan is opt-in with /daily on or /daily off; first 100 accessible members of the selected channel at 09:00 Yemen time, no automatic bans. /language selects Arabic or English for menus and scan reports; some diagnostics remain bilingual.
 
 Run python -m unittest discover -v and python -m py_compile main.py range_rules.py. These tests do not exercise real Telegram permission or participant APIs. Verify live scan coverage, private channel onboarding, persistence and permissions with a test channel before release. Review hosting costs.
