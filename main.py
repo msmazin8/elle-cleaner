@@ -29,6 +29,8 @@ class Store:
             PRIMARY KEY(uid,cid));
         CREATE TABLE IF NOT EXISTS selected(uid INTEGER PRIMARY KEY,cid INTEGER);
         CREATE TABLE IF NOT EXISTS blocked(uid INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS onboarding(uid INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS preferences(uid INTEGER PRIMARY KEY, lang TEXT NOT NULL DEFAULT 'ar', daily INTEGER NOT NULL DEFAULT 0);
         """)
     def add(self, uid, cid, peer):
@@ -63,6 +65,16 @@ class Store:
             self.db.execute('INSERT INTO preferences(uid,daily) VALUES(?,?) ON CONFLICT(uid) DO UPDATE SET daily=excluded.daily',(uid,int(enabled)))
     def daily_users(self):
         return [r[0] for r in self.db.execute('SELECT uid FROM preferences WHERE daily=1 ORDER BY uid')]
+    def onboarded(self,uid):
+        return bool(self.db.execute('SELECT 1 FROM onboarding WHERE uid=?',(uid,)).fetchone())
+    def mark_onboarded(self,uid):
+        with self.db: self.db.execute('INSERT OR IGNORE INTO onboarding VALUES(?)',(uid,))
+    def setting(self,key):
+        r=self.db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+        return r[0] if r else ''
+    def set_setting(self,key,value):
+        with self.db:
+            self.db.execute('INSERT INTO settings VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',(key,value))
     def stats(self):
         return self.db.execute('SELECT count(DISTINCT uid),count(DISTINCT cid) FROM channels').fetchone()
     def blocked(self,uid):
@@ -88,6 +100,10 @@ class Cleaner:
         self.last_scan={}
         self.public=os.getenv('PUBLIC_BETA','0')=='1'
         self.allow_bans=os.getenv('ALLOW_BANS','0')=='1'
+        self.required_channel=os.getenv('REQUIRED_CHANNEL','@elle_msz8').strip()
+        self.join_url='https://t.me/elle_msz8'
+        self.required_peer=None
+        self.membership_ready=False
 
     def allowed(self,uid):
         return uid==self.owner or (self.public and not self.store.blocked(uid))
@@ -97,6 +113,63 @@ class Cleaner:
         return en if self.store.language(uid)=='en' else ar
     async def send(self,uid,msg,**kwargs):
         await self.client.send_message(uid,msg,parse_mode=None,**kwargs)
+    async def prepare_membership(self):
+        if not self.required_channel:
+            self.membership_ready=True
+            return True
+        try:
+            self.required_peer=await self.client.get_input_entity(self.required_channel)
+            p=(await self.client(functions.channels.GetParticipantRequest(self.required_peer,types.InputPeerSelf()))).participant
+            self.membership_ready=isinstance(p,(types.ChannelParticipantAdmin,types.ChannelParticipantCreator))
+        except Exception as exc:
+            self.membership_ready=False
+            log.warning('Membership verification setup: %s',type(exc).__name__)
+        return self.membership_ready
+    async def membership(self,uid):
+        if not self.required_channel or uid==self.owner: return True
+        if not self.membership_ready and not await self.prepare_membership(): return None
+        try:
+            p=(await self.client(functions.channels.GetParticipantRequest(self.required_peer,await self.client.get_input_entity(uid)))).participant
+            if isinstance(p,types.ChannelParticipantBanned):
+                return not bool(p.left) and not bool(getattr(p.banned_rights,'view_messages',False))
+            return isinstance(p,(types.ChannelParticipant,types.ChannelParticipantSelf,types.ChannelParticipantAdmin,types.ChannelParticipantCreator))
+        except errors.UserNotParticipantError: return False
+        except errors.FloodWaitError: raise
+        except Exception as exc:
+            self.membership_ready=False
+            log.warning('Membership check unavailable: %s',type(exc).__name__)
+            return None
+    async def subscription_prompt(self,uid,status):
+        message=self.tr(uid,'💜 أهلاً بك في Elle Bots!\nاشترك في قناتنا الرسمية لاستخدام خدمات البوت مجاناً، ثم اضغط تحقق الآن.','💜 Welcome to Elle Bots!\nJoin our official channel for free access, then tap Verify membership.')
+        if status is None:
+            message+=self.tr(uid,'\nتعذر التحقق حالياً؛ حاول مرة أخرى لاحقاً.','\nVerification is temporarily unavailable. Please try again.')
+        await self.send(uid,message,buttons=[
+            [Button.url(self.tr(uid,'📢 الاشتراك في Elle Bots','📢 Join Elle Bots'),self.join_url)],
+            [Button.inline(self.tr(uid,'✅ اشتركت، تحقق الآن','✅ Joined, verify'),data='join:check')],
+            [Button.inline('العربية / English',data='menu:lang')],
+            [Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')]])
+    async def gate(self,uid,notify=True):
+        status=await self.membership(uid)
+        if status is True: return True
+        self.pending.pop(uid,None)
+        if notify: await self.subscription_prompt(uid,status)
+        return False
+    async def guide(self,uid):
+        ids=self.store.setting('guide_ids')
+        if ids and self.required_channel:
+            try:
+                await self.client.forward_messages(uid,[int(i) for i in ids.split(',')],from_peer=self.required_channel)
+            except Exception as exc:
+                log.warning('Guide forwarding unavailable: %s',type(exc).__name__)
+        await self.send(uid,self.tr(uid,
+            '📘 دليل Elle Cleaner\n1. أضف البوت مشرفاً بقناتك مع صلاحية الحظر.\n2. /add @channel لربطها.\n3. /scan أو /scan 501-1000 للفحص.\n4. /review لمراجعة المرشحين ثم تأكيد الحظر أو إلغائه.\nلا يوجد حظر تلقائي. الصور والشروحات في القناة الرسمية.',
+            '📘 Elle Cleaner guide\n1. Add the bot as channel admin with ban permission.\n2. /add @channel to link.\n3. /scan or /scan 501-1000 to scan.\n4. /review then confirm or cancel bans.\nNo automatic bans. Illustrated guides are on our official channel.'),
+            buttons=[[Button.url(self.tr(uid,'📚 الصور والشروحات','📚 Illustrated guides'),self.join_url)]])
+    async def welcome(self,uid):
+        if not self.store.onboarded(uid):
+            await self.guide(uid)
+            self.store.mark_onboarded(uid)
+        await self.help(uid)
     def flood(self,exc):
         self.cooldown=max(self.cooldown,monotonic()+exc.seconds+2)
         return f'Telegram rate limit / حد الطلبات: {exc.seconds}s. Try later.'
@@ -122,6 +195,8 @@ class Cleaner:
             raise ValueError('Broadcast channels only')
         peer=utils.get_input_peer(entity)
         cid=utils.get_peer_id(entity)
+        if self.required_peer and cid==utils.get_peer_id(self.required_peer):
+            raise PermissionError('Official channel is protected / القناة الرسمية محمية')
         await self.authorize(uid,peer)
         if len(self.store.list(uid))>=10 and cid not in self.store.list(uid):
             raise ValueError('10 channels per user in beta')
@@ -142,7 +217,7 @@ class Cleaner:
         await self.send(uid,self.tr(uid,
             '🛡️ Elle Cleaner V2\n/add @channel إضافة قناة\n/channels قنواتك\n/use -100… اختيار قناة\n/remove -100… إلغاء الربط\n/scan اختر النطاق\n/scan 501-1000 نطاق مخصص\n/review مراجعة\n/cancel إلغاء\n/status الحالة\n/language اللغة\n/daily on أو off للفحص اليومي الاختياري للقناة المحددة',
             '🛡️ Elle Cleaner V2\n/add @channel link a channel\n/channels your channels\n/use -100… select a channel\n/remove -100… unlink\n/scan choose a range\n/scan 501-1000 custom range\n/review inspect candidates\n/cancel cancel approval\n/status status\n/language language\n/daily on or off for optional daily scan of selected channel'),
-            buttons=[[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang')]])
+            buttons=[[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang'),Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')],[Button.url('Elle Bots',self.join_url)]])
     async def daily_loop(self):
         tz=timezone(timedelta(hours=3))
         while True:
@@ -156,6 +231,7 @@ class Cleaner:
                     async with self.lock:
                         self.prune()
                         if self.pending.get(uid): continue
+                        if not await self.gate(uid,notify=False): continue
                         await asyncio.wait_for(self.scan(uid,(1,100)),timeout=180)
                 except errors.FloodWaitError as exc:
                     self.pending.pop(uid,None)
@@ -227,6 +303,7 @@ class Cleaner:
 
     async def cleanup(self,uid,code):
         if not self.allow_bans: raise PermissionError('Bans disabled in beta')
+        if not await self.gate(uid): return
         self.check_cooldown()
         cid,ch=self.store.active(uid)
         p=self.pending.get(uid)
@@ -258,6 +335,8 @@ class Cleaner:
         await self.client.start(bot_token=self.token)
         me=await self.client.get_me()
         if not me.bot or me.id!=self.bot_id: raise RuntimeError('Session identity mismatch')
+        await self.prepare_membership()
+        log.info('Required channel verification ready=%s',self.membership_ready)
         @self.client.on(events.NewMessage(incoming=True))
         async def on_message(event):
             uid=event.sender_id
@@ -265,13 +344,26 @@ class Cleaner:
             parts=(event.raw_text or '').strip().split(maxsplit=1)
             if not parts: return
             cmd=parts[0].split('@')[0].lower(); arg=parts[1].strip() if len(parts)>1 else ''
-            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily'): return
+            if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily','/guide','/setguide'): return
             if self.lock.locked(): return await self.send(uid,'Busy / عملية جارية، حاول لاحقاً')
             async with self.lock:
                 self.prune()
                 try:
-                    if cmd in ('/start','/help'):
-                        await self.help(uid)
+                    if cmd not in ('/help','/guide','/language','/cancel','/remove','/setguide') and not (cmd=='/daily' and arg=='off'):
+                        if not await self.gate(uid): return
+                    if cmd=='/start':
+                        if not self.store.onboarded(uid): await self.language_menu(uid)
+                        else: await self.help(uid)
+                    elif cmd=='/help': await self.help(uid)
+                    elif cmd=='/guide': await self.guide(uid)
+                    elif cmd=='/setguide':
+                        if uid!=self.owner: raise PermissionError('Unauthorized')
+                        refs=arg.split()
+                        ids=[re.fullmatch(r'https://t\.me/elle_msz8/(\d+)',ref) for ref in refs]
+                        if arg=='off': self.store.set_setting('guide_ids','')
+                        elif not 1<=len(ids)<=4 or not all(ids): raise ValueError('Use /setguide followed by 1-4 official post links, or off')
+                        else: self.store.set_setting('guide_ids',','.join(dict.fromkeys(m.group(1) for m in ids)))
+                        await self.send(uid,'Guide updated / تم تحديث الدليل')
                     elif cmd=='/language':
                         await self.language_menu(uid)
                     elif cmd=='/daily':
@@ -331,6 +423,16 @@ class Cleaner:
                 self.prune()
                 try:
                     data=event.data.decode('ascii')
+                    if data=='join:check':
+                        await event.answer()
+                        if await self.gate(uid):
+                            if not self.store.onboarded(uid): await self.language_menu(uid)
+                            else: await self.help(uid)
+                        return
+                    if data=='menu:guide':
+                        await event.answer()
+                        await self.guide(uid)
+                        return
                     if data=='menu:lang':
                         await event.answer()
                         await self.language_menu(uid)
@@ -338,7 +440,10 @@ class Cleaner:
                     if data in ('lang:ar','lang:en'):
                         self.store.set_language(uid,data.split(':')[1])
                         await event.answer('✓')
-                        await self.help(uid)
+                        if await self.gate(uid): await self.welcome(uid)
+                        return
+                    if not data.startswith('no:') and not await self.gate(uid):
+                        await event.answer('Membership required')
                         return
                     if data.startswith('scan:'):
                         _,cid,bounds=data.split(':',2)
