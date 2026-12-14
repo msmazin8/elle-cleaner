@@ -113,6 +113,8 @@ class Cleaner:
         self.membership_ready=False
         self.publishing=False
         self.link_input={}
+        self.active_job=None
+        self.cancel_job=False
 
     def allowed(self,uid):
         return uid==self.owner or (self.public and not self.store.blocked(uid))
@@ -263,8 +265,8 @@ class Cleaner:
         await self.send(uid,self.tr(uid,'📋 اختر قناة أو مجموعة مرتبطة','📋 Select a linked channel or group'),buttons=rows)
     async def help(self,uid):
         await self.send(uid,self.tr(uid,
-            '🧹 Elle Cleaner V2.2\nمركز تنظيف القنوات والمجموعات الفائقة\n\nاختر محادثة ثم ابدأ الفحص. لا يتم الحظر إلا بعد موافقتك.\nللنطاق المخصص: /scan 501-1000\nللمراجعة: /review',
-            '🧹 Elle Cleaner V2.2\nChannel and supergroup cleaning center\n\nSelect a chat and start scanning. Bans require your confirmation.\nCustom range: /scan 501-1000\nReview: /review'),
+            '🧹 Elle Cleaner V2.3\nمركز تنظيف القنوات والمجموعات الفائقة\n\nاختر محادثة ثم ابدأ الفحص. لا يتم الحظر إلا بعد موافقتك.\nللفحص الكامل: /scan all\nللنطاق المخصص: /scan 501-1000\nللمراجعة: /review',
+            '🧹 Elle Cleaner V2.3\nChannel and supergroup cleaning center\n\nSelect a chat and start scanning. Bans require your confirmation.\nFull scan: /scan all\nCustom range: /scan 501-1000\nReview: /review'),
             buttons=[[Button.inline(self.tr(uid,'➕ إضافة قناة','➕ Add channel'),data='menu:add:channel'),Button.inline(self.tr(uid,'➕ إضافة مجموعة','➕ Add group'),data='menu:add:group')],[Button.inline(self.tr(uid,'📋 قنواتي ومجموعاتي','📋 My chats'),data='menu:chats'),Button.inline(self.tr(uid,'🔎 فحص','🔎 Scan'),data='menu:scan')],[Button.inline(self.tr(uid,'🌐 اللغة','🌐 Language'),data='menu:lang'),Button.inline(self.tr(uid,'📘 دليل الاستخدام','📘 User guide'),data='menu:guide')],[Button.url('💬 '+self.tr(uid,'الدعم الفني','Support'),'https://t.me/ElleConnectBot'),Button.url('Elle Bots',self.join_url)]])
     async def daily_loop(self):
         tz=timezone(timedelta(hours=3))
@@ -291,9 +293,10 @@ class Cleaner:
     async def scan_menu(self,uid):
         cid,ch=self.store.active(uid)
         await self.authorize(uid,ch)
-        buttons=[[Button.inline(str(n),data=f'scan:{cid}:1-{n}') for n in (100,250)],
+        buttons=[[Button.inline(self.tr(uid,'🔎 فحص كامل','🔎 Full scan'),data=f'scan:{cid}:all')],
+                 [Button.inline(str(n),data=f'scan:{cid}:1-{n}') for n in (100,250)],
                  [Button.inline(str(n),data=f'scan:{cid}:1-{n}') for n in (500,1000)]]
-        await self.send(uid,self.tr(uid,f'🔎 القناة: {cid}\nاختر النطاق أو اكتب /scan 501-1000',f'🔎 Channel: {cid}\nChoose a range or type /scan 501-1000'),buttons=buttons)
+        await self.send(uid,self.tr(uid,'🔎 اختر الفحص الكامل لكل الأعضاء المتاحين أو نطاقاً محدداً.','🔎 Scan all accessible members or choose a range.'),buttons=buttons)
 
     async def scan(self,uid,bounds):
         self.check_cooldown()
@@ -302,50 +305,89 @@ class Cleaner:
         self.pending.pop(uid,None)
         cid,ch=self.store.active(uid)
         await self.authorize(uid,ch)
-        a,b=bounds
+        full_scan=bounds is None
+        a,b=(1,None) if full_scan else bounds
         self.last_scan[uid]=monotonic()
         full=await self.client(functions.channels.GetFullChannelRequest(ch))
         expected=getattr(full.full_chat,'participants_count',None)
         seen=set(); candidates=[]; scanned=protected=unavailable=0
-        async for user in self.client.iter_participants(ch,limit=b):
-            if user.id in seen: continue
-            seen.add(user.id)
-            pos=len(seen)
-            if pos<a: continue
-            if pos>b: break
-            scanned+=1
-            role=type(getattr(user,'participant',None)).__name__
-            if user.id in self.safe(uid) or role in ('ChannelParticipantAdmin','ChannelParticipantCreator'):
-                protected+=1; continue
-            if eligible(user,role,self.safe(uid)):
-                try:
-                    peer=utils.get_input_peer(user)
-                    if not isinstance(peer,types.InputPeerUser): raise ValueError()
-                    candidates.append((user.id,peer,flags(user)))
-                except (TypeError,ValueError): unavailable+=1
-        subset=candidates[:self.batch]
-        counts={f:sum(f in c[2] for c in candidates) for f in ('Deleted','Fake','Scam')}
+        counts={f:0 for f in ('Deleted','Fake','Scam')}
+        stop=''
+        self.active_job=uid
+        self.cancel_job=False
+        try:
+            if full_scan:
+                await self.send(uid,self.tr(uid,'🔎 بدأ الفحص الكامل للأعضاء المتاحين. يمكنك إيقافه باستخدام /cancel.','🔎 Full scan of accessible members started. Use /cancel to stop.'))
+            async with asyncio.timeout(900 if full_scan else 170):
+                async for user in self.client.iter_participants(ch,limit=b):
+                    if self.cancel_job:
+                        stop=self.tr(uid,'أوقف المستخدم الفحص.','Scan cancelled by user.')
+                        break
+                    if user.id in seen: continue
+                    seen.add(user.id)
+                    pos=len(seen)
+                    if pos<a: continue
+                    if b is not None and pos>b: break
+                    scanned+=1
+                    role=type(getattr(user,'participant',None)).__name__
+                    if user.id in self.safe(uid) or role in ('ChannelParticipantAdmin','ChannelParticipantCreator'):
+                        protected+=1
+                    elif eligible(user,role,self.safe(uid)):
+                        labels=flags(user)
+                        for f in labels: counts[f]+=1
+                        if not full_scan or 'Deleted' in labels:
+                            try:
+                                peer=utils.get_input_peer(user)
+                                if not isinstance(peer,types.InputPeerUser): raise ValueError()
+                                candidates.append((user.id,peer,labels))
+                            except (TypeError,ValueError): unavailable+=1
+                    if full_scan and scanned%500==0:
+                        if not await self.gate(uid,notify=False):
+                            stop=self.tr(uid,'توقف الفحص: الاشتراك غير متحقق.','Scan stopped: membership not verified.')
+                            candidates.clear()
+                            break
+                        await self.authorize(uid,ch)
+                        if scanned%1000==0:
+                            await self.send(uid,self.tr(uid,f'⏳ تم فحص {scanned} حساباً.','⏳ Checked '+str(scanned)+' accounts.'))
+        except errors.FloodWaitError as exc:
+            stop=self.flood(exc)
+        except TimeoutError:
+            stop=self.tr(uid,'انتهت مهلة الفحص؛ النتائج جزئية.','Scan time limit reached; results are partial.')
+        except (PermissionError,ValueError):
+            candidates.clear()
+            stop=self.tr(uid,'توقف الفحص: تعذر التحقق من الصلاحيات.','Scan stopped: authorization unavailable.')
+        except Exception as exc:
+            candidates.clear()
+            log.warning('Scan stopped: %s',type(exc).__name__)
+            stop=self.tr(uid,'تعذر إكمال الفحص.','Scan could not be completed.')
+        finally:
+            self.active_job=None
+        if self.cancel_job:
+            candidates.clear()
+            stop=self.tr(uid,'تم إلغاء الفحص؛ لا توجد موافقة نشطة.','Scan cancelled; no active approval.')
+        subset=candidates if full_scan else candidates[:self.batch]
         total=expected if expected is not None else "?"
+        scope=self.tr(uid,'كامل الأعضاء المتاحين','All accessible members') if full_scan else f'{a}-{b}'
         report=self.tr(uid,
-            f'🔎 Elle Cleaner V2 • تقرير الفحص\nالقناة: {cid}\nالنطاق: {a}-{b}\n'
-            f'إجمالي معلن: {total}\nالمفحوصون: {scanned}/{b-a+1}\nمحميون: {protected}\n'
-            f'مرشحون: {len(candidates)}\nDeleted: {counts["Deleted"]} | Fake: {counts["Fake"]} | Scam: {counts["Scam"]}\n'
-            f'معرفات غير قابلة للاستخدام: {unavailable}\nترتيب Telegram قد يتغير والتغطية غير مضمونة. لم يحظر أي حساب.',
-            f'🔎 Elle Cleaner V2 • Scan\nChannel: {cid}\nRange: {a}-{b}\n'
-            f'Advertised members: {total}\nChecked: {scanned}/{b-a+1}\nProtected: {protected}\n'
-            f'Candidates: {len(candidates)}\nDeleted: {counts["Deleted"]} | Fake: {counts["Fake"]} | Scam: {counts["Scam"]}\n'
-            f'Unusable peers: {unavailable}\nTelegram order may change; coverage not guaranteed. No accounts banned.')
+            f'🔎 Elle Cleaner V2.3\nالنطاق: {scope}\nإجمالي معلن: {total}\nتم فحص: {scanned}\nمحميون: {protected}\nمحذوفون: {counts["Deleted"]}\nمزيفون: {counts["Fake"]} | احتياليون: {counts["Scam"]}\nمعرفات غير قابلة للاستخدام: {unavailable}\nلم يُحظر أي حساب.',
+            f'🔎 Elle Cleaner V2.3\nScope: {scope}\nAdvertised members: {total}\nChecked: {scanned}\nProtected: {protected}\nDeleted: {counts["Deleted"]}\nFake: {counts["Fake"]} | Scam: {counts["Scam"]}\nUnusable peers: {unavailable}\nNo accounts banned.')
+        if stop: report+='\n⚠️ '+stop
+        if full_scan and (stop or expected is None or scanned<expected):
+            report+=self.tr(uid,'\nالتغطية غير مؤكدة أو جزئية بسبب حدود تليجرام.','\nCoverage is partial or unverified because of Telegram limits.')
+        if full_scan:
+            report+=self.tr(uid,'\nالتنظيف الجماعي مخصص للمحذوفين فقط، وليس الحسابات المزيفة أو الاحتيالية غير المحذوفة.','\nBulk cleanup is deleted accounts only, not active fake/scam accounts.')
         if subset:
             code=secrets.token_hex(12)
-            self.pending[uid]=Approval(uid,cid,code,monotonic()+7200,subset,bounds)
-            report+=self.tr(uid,f'\nالدفعة: {len(subset)}. /review\nالموافقة تنتهي بعد ساعتين.',f'\nBatch: {len(subset)}. /review\nApproval expires after 2h.')
+            # A full scan approves only the exact deleted candidates seen in this scan.
+            self.pending[uid]=Approval(uid,cid,code,monotonic()+7200,subset,(1,scanned) if full_scan else bounds)
+            self.pending[uid].deleted_only=full_scan
+            report+=self.tr(uid,f'\nعدد الحسابات القابلة للتنظيف: {len(subset)}. الموافقة صالحة لساعتين.',f'\nEligible for cleanup: {len(subset)}. Approval valid for two hours.')
+            buttons=[]
             if self.allow_bans:
-                report+=self.tr(uid,'\nالموافقة تحظر الحسابات من هذه القناة حتى رفع الحظر.','\nConfirming bans these accounts from this channel until unbanned.')
-                yes=Button.inline(self.tr(uid,'تأكيد الحظر','Confirm ban'),data='yes:'+code)
-                buttons=[[yes,Button.inline(self.tr(uid,'إلغاء','Cancel'),data='no:'+code)]]
-            else:
-                report+='\nPreview only / فحص تجريبي، الحظر معطل.'
-                buttons=[[Button.inline(self.tr(uid,'إلغاء','Cancel'),data='no:'+code)]]
+                report+=self.tr(uid,'\nالتأكيد يحظر الحسابات من هذه المحادثة حتى رفع الحظر.','\nConfirmation bans these accounts from this chat until unbanned.')
+                label=self.tr(uid,'🧹 تنظيف جميع المحذوفين المكتشفين','🧹 Clean all detected deleted accounts') if full_scan else self.tr(uid,'تأكيد الحظر','Confirm ban')
+                buttons.append([Button.inline(label,data='yes:'+code)])
+            buttons.append([Button.inline(self.tr(uid,'إلغاء','Cancel'),data='no:'+code)])
             await self.send(uid,report,buttons=buttons)
         else: await self.send(uid,report)
 
@@ -358,26 +400,45 @@ class Cleaner:
         if not p or not p.valid(uid,cid,code): raise ValueError('Expired or mismatched approval')
         self.pending.pop(uid,None)
         await self.authorize(uid,ch)
+        deleted_only=getattr(p,'deleted_only',False)
         ok=skip=fail=0
         stop=''
-        for target,peer,_ in p.candidates:
-            try:
-                await self.authorize(uid,ch)
-                if target in self.safe(uid): skip+=1; continue
-                r=await self.client(functions.channels.GetParticipantRequest(ch,peer))
-                user=next((u for u in r.users if u.id==target),None)
-                if not eligible(user,type(r.participant).__name__,self.safe(uid)):
-                    skip+=1; continue
-                await self.client(functions.channels.EditBannedRequest(ch,peer,
-                    types.ChatBannedRights(until_date=None,view_messages=True)))
-                ok+=1
-            except errors.UserNotParticipantError: skip+=1
-            except errors.FloodWaitError as exc: fail+=1; stop=self.flood(exc); break
-            except Exception as exc: fail+=1; stop=type(exc).__name__; break
-            await asyncio.sleep(1.5)
-        await self.send(uid,f'📋 Channel {cid}\nRange: {p.bounds[0]}-{p.bounds[1]}\n'
-            f'Banned: {ok}\nSkipped: {skip}\nFailed/uncertain: {fail}\n'
-            f'Not attempted: {len(p.candidates)-ok-skip-fail}\n{stop}')
+        self.active_job=uid
+        self.cancel_job=False
+        try:
+            await self.send(uid,self.tr(uid,f'🧹 بدأ التنظيف لـ {len(p.candidates)} حساباً. /cancel للإيقاف.','🧹 Cleanup started for '+str(len(p.candidates))+' accounts. /cancel to stop.'))
+            for i,(target,peer,_) in enumerate(p.candidates):
+                if self.cancel_job or not p.valid(uid,cid,code):
+                    stop=self.tr(uid,'تم الإيقاف أو انتهت صلاحية الموافقة.','Stopped or approval expired.')
+                    break
+                try:
+                    if i%self.batch==0 and not await self.gate(uid,notify=False):
+                        stop=self.tr(uid,'الاشتراك غير متحقق.','Membership not verified.')
+                        break
+                    await self.authorize(uid,ch)
+                    if self.cancel_job: break
+                    if target in self.safe(uid): skip+=1; continue
+                    r=await self.client(functions.channels.GetParticipantRequest(ch,peer))
+                    user=next((u for u in r.users if u.id==target),None)
+                    if not eligible(user,type(r.participant).__name__,self.safe(uid)) or (deleted_only and 'Deleted' not in flags(user)):
+                        skip+=1; continue
+                    if self.cancel_job: break
+                    await self.client(functions.channels.EditBannedRequest(ch,peer,
+                        types.ChatBannedRights(until_date=None,view_messages=True)))
+                    ok+=1
+                except errors.UserNotParticipantError: skip+=1
+                except errors.FloodWaitError as exc: fail+=1; stop=self.flood(exc); break
+                except Exception as exc: fail+=1; stop=type(exc).__name__; break
+                if (i+1)%self.batch==0:
+                    await self.send(uid,self.tr(uid,f'⏳ تم حظر {ok}، وتجاوز {skip}.',f'⏳ Banned {ok}; skipped {skip}.'))
+                await asyncio.sleep(1.5)
+        finally:
+            self.active_job=None
+        if self.cancel_job: stop=self.tr(uid,'تم الإيقاف بطلبك.','Stopped at your request.')
+        remaining=len(p.candidates)-ok-skip-fail
+        await self.send(uid,self.tr(uid,
+            f'📋 نتيجة التنظيف\nتم الحظر: {ok}\nتم التجاوز: {skip}\nتعذر التأكيد: {fail}\nلم تُعالج: {remaining}\n{stop}',
+            f'📋 Cleanup result\nBanned: {ok}\nSkipped: {skip}\nFailed/uncertain: {fail}\nNot attempted: {remaining}\n{stop}'))
 
     async def run(self):
         await self.client.start(bot_token=self.token)
@@ -414,6 +475,9 @@ class Cleaner:
                     return
             cmd=parts[0].split('@')[0].lower(); arg=parts[1].strip() if len(parts)>1 else ''
             if cmd not in ('/start','/help','/add','/channels','/use','/remove','/scan','/review','/cancel','/status','/admin','/block','/unblock','/language','/daily','/guide','/setguide','/publishguide'): return
+            if cmd=='/cancel' and self.active_job==uid:
+                self.cancel_job=True
+                return await self.send(uid,self.tr(uid,'✅ تم طلب الإيقاف.','✅ Stop requested.'))
             if self.lock.locked(): return await self.send(uid,'Busy / عملية جارية، حاول لاحقاً')
             async with self.lock:
                 self.prune()
@@ -480,13 +544,14 @@ class Cleaner:
                         self.check_cooldown()
                         if cmd=='/add': await self.add(uid,arg)
                         elif cmd=='/scan':
-                            if arg: await asyncio.wait_for(self.scan(uid,parse_range(arg)),timeout=180)
+                            if arg.lower()=='all': await self.scan(uid,None)
+                            elif arg: await asyncio.wait_for(self.scan(uid,parse_range(arg)),timeout=180)
                             else: await self.scan_menu(uid)
                         else:
                             cid,ch=self.store.active(uid); await self.authorize(uid,ch)
                             p=self.pending.get(uid)
                             if not p or not p.valid(uid,cid): raise ValueError('No valid approval')
-                            await self.send(uid,f'Channel {cid} • {p.bounds}\n'+'\n'.join(f'{c[0]}: {", ".join(c[2])}' for c in p.candidates))
+                            await self.send(uid,self.tr(uid,f'مرشحون: {len(p.candidates)}. أول 25 حساباً:',f'Candidates: {len(p.candidates)}. First 25 accounts:')+'\n'+'\n'.join(f'{c[0]}: {", ".join(c[2])}' for c in p.candidates[:25]))
                 except errors.FloodWaitError as exc:
                     self.pending.pop(uid,None); await self.send(uid,self.flood(exc))
                 except (ValueError,PermissionError) as exc: await self.send(uid,str(exc))
@@ -558,7 +623,8 @@ class Cleaner:
                         _,cid,bounds=data.split(':',2)
                         if self.store.active(uid)[0]!=int(cid): raise ValueError('Channel changed')
                         await event.answer('Scan started')
-                        await asyncio.wait_for(self.scan(uid,parse_range(bounds)),timeout=180)
+                        if bounds=='all': await self.scan(uid,None)
+                        else: await asyncio.wait_for(self.scan(uid,parse_range(bounds)),timeout=180)
                         return
                     action,code=data.split(':',1)
                     cid,ch=self.store.active(uid); p=self.pending.get(uid)
@@ -573,7 +639,7 @@ class Cleaner:
                 except Exception as exc:
                     self.pending.pop(uid,None)
                     await self.send(uid,f'Not completed / لم يكتمل: {type(exc).__name__}')
-        log.info('Elle Cleaner V2.2 channels and supergroups started; public=%s bans=%s',self.public,self.allow_bans)
+        log.info('Elle Cleaner V2.3 channels and supergroups started; public=%s bans=%s',self.public,self.allow_bans)
         task=asyncio.create_task(self.daily_loop())
         try:
             await self.client.run_until_disconnected()
