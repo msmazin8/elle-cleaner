@@ -709,6 +709,37 @@ def main():
     except APIError:
         logging.warning('Required channel verification ready=False')
     logging.info('Elle Guardian V1.8 MTProto unban started: @%s',me['username'])
+    # A deliberately scoped, one-time infrastructure operator request.
+    # Claim durably before any Telegram mutation; never replay on restart.
+    request=os.getenv('ONE_SHOT_UNBAN_REQUEST','')
+    if re.fullmatch(r'[A-Za-z0-9_-]{1,80}',request) and storage is not None:
+        key='operator-unban:'+request
+        claimed=store.db.execute('SELECT value FROM settings WHERE key=?',(key,)).fetchone()
+        if not claimed:
+            with store.db:
+                store.db.execute('INSERT INTO settings VALUES(?,?)',(key,'claimed'))
+            storage.save(store,dbpath)
+            try:
+                ref=os.environ['ONE_SHOT_UNBAN_CHAT']
+                uid=int(os.environ['ONE_SHOT_UNBAN_OWNER'])
+                if not re.fullmatch(r'@[A-Za-z0-9_]{4,32}',ref):raise ValueError('Invalid scope')
+                chat=api.call('getChat',chat_id=ref)
+                cid=chat['id']
+                if chat.get('type')!='channel' or chat.get('username','').lower()!=ref[1:].lower():
+                    raise APIError('Scope mismatch')
+                if not bot.authorized(cid,uid) or not bot.can_ban(cid):
+                    raise APIError('Owner or administrator authorization unavailable')
+                ids,total=bot.live_bans(cid,uid)
+                logging.info('Operator unban discovery: accessible=%s reported=%s',len(ids),total)
+                if not ids:
+                    logging.info('Operator unban completed without mutations: reported_remaining=%s',total)
+                elif bot.start_unban_all(cid,uid,tuple((target,0,'live') for target in ids)):
+                    bot.unban_jobs[cid]['operator_request']=request
+                    logging.info('Operator unban queued: count=%s',len(ids))
+                else:
+                    logging.warning('Operator unban could not start')
+            except Exception as exc:
+                logging.warning('Operator unban aborted: %s (%s)',type(exc).__name__,str(exc) if isinstance(exc,APIError) else 'configuration or connection error')
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=1 if bot.unban_jobs else 30,allowed_updates=['message','edited_message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
