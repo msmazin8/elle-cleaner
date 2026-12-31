@@ -1,4 +1,5 @@
 """Elle Guardian: owner-authorized security monitoring and opt-in leaver bans."""
+import asyncio
 import json
 import logging
 import os
@@ -175,6 +176,7 @@ class Guardian:
         self.api,self.store,self.bot_id=api,store,bot_id
         self.ui=Dashboard(self)
         self.unban_jobs={}
+        self.mt_session=''
     def subscribed(self,uid):
         try:
             official=os.getenv('REQUIRED_CHANNEL_ID','@elle_msz8')
@@ -240,6 +242,50 @@ class Guardian:
     def can_ban(self,cid):
         p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
         return p.get('status')=='administrator' and p.get('can_restrict_members') is True
+    def live_bans(self,cid,uid):
+        """Read Telegram's kicked list, not the local departure history."""
+        if not self.authorized(cid,uid) or not self.can_ban(cid) or self.store.kind(cid)=='group':
+            raise APIError('Unauthorized or unsupported chat')
+        try:
+            chat=self.api.call('getChat',chat_id=cid)
+            if chat.get('type') not in ('channel','supergroup'): raise APIError('Unsupported chat')
+            return asyncio.run(asyncio.wait_for(self.fetch_live_bans(cid,chat.get('username')),timeout=90))
+        except Exception as exc:
+            logging.warning('Live ban list unavailable: %s',type(exc).__name__)
+            raise APIError('Live ban list unavailable') from None
+    async def fetch_live_bans(self,cid,username):
+        from telethon import TelegramClient,functions,types,utils
+        from telethon.sessions import StringSession
+        session=StringSession(self.mt_session)
+        client=TelegramClient(session,int(os.environ['API_ID']),os.environ['API_HASH'],receive_updates=False,flood_sleep_threshold=0,request_retries=1,connection_retries=1)
+        try:
+            await client.start(bot_token=os.environ['GUARDIAN_BOT_TOKEN'])
+            me=await client.get_me()
+            if not me.bot or me.id!=self.bot_id:raise APIError('Identity mismatch')
+            self.mt_session=session.save()
+            raw,kind=utils.resolve_id(cid)
+            if kind is not types.PeerChannel:raise APIError('Unsupported chat')
+            if username:
+                peer=await client.get_input_entity('@'+username)
+                if utils.get_peer_id(peer)!=cid:raise APIError('Chat identity mismatch')
+            else:
+                # Telegram specifies zero access hashes for bots without a cached hash.
+                peer=types.InputPeerChannel(raw,0)
+            result=set(); offset=0; total=None
+            while True:
+                page=await client(functions.channels.GetParticipantsRequest(peer,types.ChannelParticipantsKicked(''),offset,200,0))
+                total=page.count
+                participants=page.participants
+                if not participants:break
+                for p in participants:
+                    if isinstance(p,types.ChannelParticipantBanned) and getattr(p.banned_rights,'view_messages',False) is True and isinstance(p.peer,types.PeerUser):
+                        result.add(p.peer.user_id)
+                offset+=len(participants)
+                if offset>=total:break
+                await asyncio.sleep(0.3)
+            return tuple(sorted(result)),total
+        finally:
+            await client.disconnect()
     def start_unban_all(self,cid,uid,records):
         if cid in self.unban_jobs or not self.authorized(cid,uid) or not self.can_ban(cid): return False
         if self.store.kind(cid)=='group' or not records: return False
@@ -253,6 +299,12 @@ class Guardian:
         left=len(job['records'])-job['index']
         text=t(f'🔓 نتيجة رفع الحظر الجماعي\nتم رفع الحظر: {job["ok"]}\nتم التجاوز: {job["skip"]}\nغير مؤكد: {job["failed"]}\nلم يعالج: {left}',f'🔓 Bulk unban result\nUnbanned: {job["ok"]}\nSkipped: {job["skip"]}\nUncertain: {job["failed"]}\nNot processed: {left}')
         if reason:text+='\n'+reason
+        elif any(r[2]=='live' for r in job['records']):
+            try:
+                ids,total=self.live_bans(cid,uid)
+                text+='\n'+t(f'المتبقي وفق قائمة تليجرام: {total}',f'Remaining according to Telegram: {total}')
+                if len(ids)<total:text+='\n'+t('القائمة المتاحة جزئية؛ لا يمكن ضمان إزالة كل الحظر.','Accessible list is partial; complete removal cannot be guaranteed.')
+            except APIError:text+='\n'+t('تعذر إعادة التحقق من قائمة الحظر.','Could not recheck the live ban list.')
         try:self.ui.send(uid,text,[[self.ui.channel_button(uid,cid)]])
         except APIError:logging.warning('Bulk unban report unavailable')
     def step_unban_all(self,cid,limit=5):
@@ -265,11 +317,17 @@ class Guardian:
             for _ in range(limit):
                 if job['index']>=len(job['records']):break
                 target,stamp,state=job['records'][job['index']]
-                if target in (uid,self.bot_id) or self.store.departure(cid,target)!=(stamp,state):
+                if target in (uid,self.bot_id) or (state!='live' and self.store.departure(cid,target)!=(stamp,state)):
                     job['skip']+=1;job['index']+=1;continue
                 # Only a currently banned account is eligible. Never eject a current member.
-                member=self.api.call('getChatMember',chat_id=cid,user_id=target)
-                status=member.get('status')
+                try:
+                    member=self.api.call('getChatMember',chat_id=cid,user_id=target)
+                    status=member.get('status')
+                except APIError as exc:
+                    if state!='live' or 'HTTP 400' not in str(exc):raise
+                    # Some historical IDs cannot be resolved by Bot API. The safe
+                    # only_if_banned operation below still cannot kick a member.
+                    status='kicked'
                 if status in ('left','member','administrator','creator','restricted'):
                     self.store.departure_state(cid,target,'unbanned')
                     job['skip']+=1;job['index']+=1;continue
@@ -279,12 +337,15 @@ class Guardian:
                     return self.finish_unban_all(cid,t('توقفت العملية: الصلاحيات تغيرت.','Stopped: permissions changed.'))
                 try:
                     result=self.api.call('unbanChatMember',chat_id=cid,user_id=target,only_if_banned=True)
-                except APIError:
+                except APIError as exc:
                     job['failed']+=1;job['index']+=1
+                    if 'HTTP 400' in str(exc):
+                        time.sleep(0.3)
+                        continue
                     return self.finish_unban_all(cid,t('توقف التنفيذ عند خطأ من تليجرام. أعد الاختيار لمعالجة الحالات المتبقية.','Stopped on Telegram error. Select again to process remaining cases.'))
                 if result is not True:
                     job['failed']+=1;job['index']+=1
-                    return self.finish_unban_all(cid,t('تعذر تأكيد النتيجة.','Result could not be confirmed.'))
+                    continue
                 self.store.departure_state(cid,target,'unbanned')
                 job['ok']+=1;job['index']+=1
                 time.sleep(0.25)
@@ -570,7 +631,7 @@ def main():
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.6 bulk unban started: @%s',me['username'])
+    logging.info('Elle Guardian V1.7 live ban list started: @%s',me['username'])
     while True:
         try:
             for u in api.call('getUpdates',offset=store.offset(),timeout=1 if bot.unban_jobs else 30,allowed_updates=['message','edited_message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
