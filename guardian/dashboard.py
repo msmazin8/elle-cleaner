@@ -394,7 +394,7 @@ class Dashboard:
                 rows.append([button(t('🔓 رفع الحظر عن الجميع (قائمة تليجرام)','🔓 Unban all (Telegram list)'),f'ui:unbanall:{cid}')])
             rows.extend([[button(t(f'🔓 {target}',f'🔓 {target}'),f'ui:unban:{cid}:{target}')] for target,_,_ in records[:25]])
             rows.append([button(t('↩️ المغادرون','↩️ Leavers'),f'ui:leavers:{cid}')])
-            return self.send(uid,t(f'🔓 حالات الحظر المسجلة: {len(records)}\nالقائمة تعرض أحدث 25 حالة مسجلة؛ زر الجميع يجلب قائمة الحظر الفعلية من تليجرام.',f'🔓 Recorded bans: {len(records)}\nList shows latest 25 recorded cases; Unban all fetches Telegram's live ban list.'),rows)
+            return self.send(uid,t(f'🔓 حالات الحظر المسجلة: {len(records)}\nالقائمة تعرض أحدث 25 حالة مسجلة؛ زر الجميع يجلب قائمة الحظر الفعلية من تليجرام.',f'🔓 Recorded bans: {len(records)}\nList shows latest 25 recorded cases; Unban all fetches the live ban list from Telegram.'),rows)
         if action=='unbanall':
             if self.s.kind(cid)=='group':
                 return self.send(uid,t('رفع الحظر الجماعي متاح للقنوات والمجموعات الفائقة فقط.','Bulk unban supports channels and supergroups only.'),[[self.channel_button(uid,cid)]])
