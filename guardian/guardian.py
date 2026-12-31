@@ -150,6 +150,8 @@ class Store:
         return True
     def departure_state(self,cid,uid,state):
         with self.db: self.db.execute('UPDATE departures SET state=? WHERE cid=? AND uid=?',(state,cid,uid))
+    def recorded_bans(self,cid):
+        return self.db.execute("SELECT uid,event_at,state FROM departures WHERE cid=? AND state IN ('banned','attempted') ORDER BY event_at DESC,uid",(cid,)).fetchall()
     def pending_departures(self,cid):
         return self.db.execute("SELECT uid,event_at FROM departures WHERE cid=? AND state='pending' AND event_at>=? ORDER BY event_at DESC LIMIT 25",(cid,int(time.time())-86400)).fetchall()
     def set_setting_kind(self,cid,kind):
@@ -172,6 +174,7 @@ class Guardian:
     def __init__(self,api,store,bot_id):
         self.api,self.store,self.bot_id=api,store,bot_id
         self.ui=Dashboard(self)
+        self.unban_jobs={}
     def subscribed(self,uid):
         try:
             official=os.getenv('REQUIRED_CHANNEL_ID','@elle_msz8')
@@ -237,6 +240,57 @@ class Guardian:
     def can_ban(self,cid):
         p=self.api.call('getChatMember',chat_id=cid,user_id=self.bot_id)
         return p.get('status')=='administrator' and p.get('can_restrict_members') is True
+    def start_unban_all(self,cid,uid,records):
+        if cid in self.unban_jobs or not self.authorized(cid,uid) or not self.can_ban(cid): return False
+        if self.store.kind(cid)=='group' or not records: return False
+        self.unban_jobs[cid]={'uid':uid,'records':tuple(records),'index':0,'ok':0,'skip':0,'failed':0}
+        return True
+    def finish_unban_all(self,cid,reason=''):
+        job=self.unban_jobs.pop(cid,None)
+        if not job:return
+        uid=job['uid']
+        t=lambda ar,en:self.ui.tr(uid,ar,en)
+        left=len(job['records'])-job['index']
+        text=t(f'🔓 نتيجة رفع الحظر الجماعي\nتم رفع الحظر: {job["ok"]}\nتم التجاوز: {job["skip"]}\nغير مؤكد: {job["failed"]}\nلم يعالج: {left}',f'🔓 Bulk unban result\nUnbanned: {job["ok"]}\nSkipped: {job["skip"]}\nUncertain: {job["failed"]}\nNot processed: {left}')
+        if reason:text+='\n'+reason
+        try:self.ui.send(uid,text,[[self.ui.channel_button(uid,cid)]])
+        except APIError:logging.warning('Bulk unban report unavailable')
+    def step_unban_all(self,cid,limit=5):
+        job=self.unban_jobs.get(cid)
+        if not job:return
+        uid=job['uid'];t=lambda ar,en:self.ui.tr(uid,ar,en)
+        try:
+            if not self.authorized(cid,uid) or not self.can_ban(cid):
+                return self.finish_unban_all(cid,t('توقفت العملية: الصلاحيات غير متاحة.','Stopped: authorization unavailable.'))
+            for _ in range(limit):
+                if job['index']>=len(job['records']):break
+                target,stamp,state=job['records'][job['index']]
+                if target in (uid,self.bot_id) or self.store.departure(cid,target)!=(stamp,state):
+                    job['skip']+=1;job['index']+=1;continue
+                # Only a currently banned account is eligible. Never eject a current member.
+                member=self.api.call('getChatMember',chat_id=cid,user_id=target)
+                status=member.get('status')
+                if status in ('left','member','administrator','creator','restricted'):
+                    self.store.departure_state(cid,target,'unbanned')
+                    job['skip']+=1;job['index']+=1;continue
+                if status!='kicked':
+                    job['skip']+=1;job['index']+=1;continue
+                if not self.authorized(cid,uid) or not self.can_ban(cid):
+                    return self.finish_unban_all(cid,t('توقفت العملية: الصلاحيات تغيرت.','Stopped: permissions changed.'))
+                try:
+                    result=self.api.call('unbanChatMember',chat_id=cid,user_id=target,only_if_banned=True)
+                except APIError:
+                    job['failed']+=1;job['index']+=1
+                    return self.finish_unban_all(cid,t('توقف التنفيذ عند خطأ من تليجرام. أعد الاختيار لمعالجة الحالات المتبقية.','Stopped on Telegram error. Select again to process remaining cases.'))
+                if result is not True:
+                    job['failed']+=1;job['index']+=1
+                    return self.finish_unban_all(cid,t('تعذر تأكيد النتيجة.','Result could not be confirmed.'))
+                self.store.departure_state(cid,target,'unbanned')
+                job['ok']+=1;job['index']+=1
+                time.sleep(0.25)
+            if job['index']>=len(job['records']):self.finish_unban_all(cid)
+        except APIError:
+            self.finish_unban_all(cid,t('توقف التنفيذ بسبب تعذر الاتصال بتليجرام.','Stopped: Telegram unavailable.'))
     def ban_departure(self,cid,owner,target,mode,stamp=None):
         if not self.authorized(cid,owner) or not self.subscribed(owner) or not self.can_ban(cid):
             return 'permissions'
@@ -516,13 +570,23 @@ def main():
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.5 channel and group protection started: @%s',me['username'])
+    logging.info('Elle Guardian V1.6 bulk unban started: @%s',me['username'])
     while True:
         try:
-            for u in api.call('getUpdates',offset=store.offset(),timeout=30,allowed_updates=['message','edited_message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
+            for u in api.call('getUpdates',offset=store.offset(),timeout=1 if bot.unban_jobs else 30,allowed_updates=['message','edited_message','chat_member','my_chat_member','channel_post','edited_channel_post','callback_query']):
                 try: bot.handle(u)
                 except Exception as exc: logging.warning('Event failed: %s',type(exc).__name__)
                 store.save_offset(u['update_id']+1)
+                if storage:
+                    while True:
+                        try:
+                            storage.save(store,dbpath)
+                            break
+                        except Exception as exc:
+                            logging.warning('Snapshot unavailable (%s); polling paused',type(exc).__name__)
+                            time.sleep(15)
+            for cid in list(bot.unban_jobs):
+                bot.step_unban_all(cid)
                 if storage:
                     while True:
                         try:
