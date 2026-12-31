@@ -227,7 +227,8 @@ class Dashboard:
         prompts={
             'auto':t('⚠️ تفعيل الحظر التلقائي يمنع المغادرين طوعاً من العودة حتى رفع الحظر. أبلغ أعضاء القناة بهذه السياسة أولاً. هل تؤكد؟','⚠️ Automatic bans permanently prevent voluntary leavers from rejoining until unbanned. Notify members of this policy first. Confirm?'),
             'unlink':t('إيقاف المراقبة؟ لن يرفع الحظر السابق.','Stop monitoring? Existing bans will remain.'),
-            'unban':t(f'رفع الحظر عن {target}؟',f'Unban {target}?')}
+            'unban':t(f'رفع الحظر عن {target}؟',f'Unban {target}?'),
+            'unbanall':t(f'🔓 هل تؤكد رفع الحظر عن جميع الحالات المسجلة ({len(target) if isinstance(target,tuple) else 0})؟ سيتم التحقق من كل حالة. لن يتغير وضع الحظر التلقائي، ولن يعود الأعضاء تلقائياً.',f'🔓 Unban all recorded cases ({len(target) if isinstance(target,tuple) else 0})? Each case will be checked. Automatic ban mode will not change, and members will not rejoin automatically.')}
         self.send(uid,prompts[action],[[button(t('✅ تأكيد','✅ Confirm'),f'ui:confirm:{token}'),button(t('❌ إلغاء','❌ Cancel'),f'ui:channel:{cid}')]])
     def admin_kind(self,uid,member):
         u=member.get('user',{})
@@ -333,6 +334,10 @@ class Dashboard:
                 self.s.disable(cid)
                 self.saved(uid,cid,t('تم إيقاف المراقبة.','Monitoring disabled.'),[[button(t('📢 قنواتي','📢 My channels'),'ui:channels')]])
                 return self.channels(uid)
+            if kind=='unbanall':
+                if self.g.start_unban_all(cid,uid,target):
+                    return self.send(uid,t(f'✅ تم التأكيد. بدأ رفع الحظر عن {len(target)} حالة مسجلة.',f'✅ Confirmed. Processing {len(target)} recorded bans.'),[[button(t('⏹ إيقاف العملية','⏹ Stop operation'),f'ui:unbanstop:{cid}')],[self.channel_button(uid,cid)]])
+                return self.send(uid,t('تعذر البدء. تحقق من الصلاحيات أو وجود عملية جارية.','Unable to start. Check permissions or an existing job.'),[[self.channel_button(uid,cid)]])
             if kind=='unban':
                 d=self.s.departure(cid,target)
                 if d and d[1] in ('banned','attempted') and self.g.can_ban(cid):
@@ -347,7 +352,7 @@ class Dashboard:
         if action=='channel': return self.channel(uid,cid)
         if not self.g.authorized(cid,uid):
             return self.send(uid,t('غير مصرح.','Unauthorized.'),[[self.home_button(uid)]])
-        if action not in ('leavers','bans','unban','unlink','mode','toggle','links','posts') and not self.g.subscribed(uid): return self.subscription(uid)
+        if action not in ('leavers','bans','unban','unbanall','unbanstop','unlink','mode','toggle','links','posts') and not self.g.subscribed(uid): return self.subscription(uid)
         if action=='notifications':return self.notifications(uid,cid)
         if action=='route' and len(parts)==4 and parts[3] in ('private','public','both'):
             mode=parts[3]
@@ -381,9 +386,29 @@ class Dashboard:
             rows.append([button(t('↩️ المغادرون','↩️ Leavers'),f'ui:leavers:{cid}')])
             return self.send(uid,t('📋 طلبات المراجعة (24 ساعة)','📋 Pending review (24 hours)'),rows)
         if action=='bans':
-            rows=[[button(t(f'🔓 {target}',f'🔓 {target}'),f'ui:unban:{cid}:{target}')] for (target,) in self.s.db.execute("SELECT uid FROM departures WHERE cid=? AND state IN ('banned','attempted') ORDER BY event_at DESC LIMIT 25",(cid,))]
+            records=self.s.recorded_bans(cid)
+            rows=[]
+            if cid in self.g.unban_jobs:
+                rows.append([button(t('⏹ إيقاف رفع الحظر الجماعي','⏹ Stop bulk unban'),f'ui:unbanstop:{cid}')])
+            elif records and self.s.kind(cid)!='group':
+                rows.append([button(t(f'🔓 رفع الحظر عن الجميع ({len(records)})',f'🔓 Unban all ({len(records)})'),f'ui:unbanall:{cid}')])
+            rows.extend([[button(t(f'🔓 {target}',f'🔓 {target}'),f'ui:unban:{cid}:{target}')] for target,_,_ in records[:25]])
             rows.append([button(t('↩️ المغادرون','↩️ Leavers'),f'ui:leavers:{cid}')])
-            return self.send(uid,t('🔓 أحدث حالات الحظر المسجلة','🔓 Latest recorded bans'),rows)
+            return self.send(uid,t(f'🔓 حالات الحظر المسجلة: {len(records)}\nالقائمة تعرض أحدث 25 حالة؛ زر الجميع يشمل كل السجلات.',f'🔓 Recorded bans: {len(records)}\nList shows latest 25; Unban all includes every record.'),rows)
+        if action=='unbanall':
+            if self.s.kind(cid)=='group':
+                return self.send(uid,t('رفع الحظر الجماعي متاح للقنوات والمجموعات الفائقة فقط.','Bulk unban supports channels and supergroups only.'),[[self.channel_button(uid,cid)]])
+            if not self.g.can_ban(cid):
+                return self.send(uid,t('امنح البوت صلاحية رفع الحظر.','Grant the bot unban permission.'),[[self.channel_button(uid,cid)]])
+            records=tuple(self.s.recorded_bans(cid))
+            if not records or cid in self.g.unban_jobs:
+                return self.send(uid,t('لا توجد حالات مسجلة أو توجد عملية جارية.','No recorded cases or a job is already running.'),[[self.channel_button(uid,cid)]])
+            return self.confirm(uid,cid,'unbanall',records)
+        if action=='unbanstop':
+            job=self.g.unban_jobs.get(cid)
+            if job and job['uid']==uid:
+                self.g.finish_unban_all(cid,t('تم إيقاف العملية بطلبك.','Stopped at your request.'))
+            return self.leavers(uid,cid)
         if action=='unban' and len(parts)==4:
             target=int(parts[3])
             d=self.s.departure(cid,target)
