@@ -295,3 +295,59 @@ class GroupSupportTests(NotificationRouteTests):
         old=self.a.call.side_effect
         self.a.call.side_effect=lambda method,**kw: {'type':'supergroup'} if method=='getChat' else old(method,**kw)
         self.assertTrue(self.g.public_target(self.cid,1,self.cid))
+
+
+class BulkUnbanTests(DashboardTests):
+    def seed(self,n=35):
+        for target in range(100,100+n):
+            self.s.record_departure(self.cid,target,self.now)
+            self.s.departure_state(self.cid,target,'banned')
+        self.target_status='kicked'
+    def test_all_records_one_confirmation(self):
+        from unittest.mock import patch
+        self.seed()
+        self.cb(f'ui:bans:{self.cid}')
+        self.assertTrue(any(b.get('callback_data')==f'ui:unbanall:{self.cid}' for row in self.a.send.call_args.kwargs['reply_markup']['inline_keyboard'] for b in row))
+        self.cb(f'ui:unbanall:{self.cid}')
+        self.assertFalse(self.calls('unbanChatMember'))
+        token=self.g.ui.confirmations[1][0]
+        self.cb('ui:confirm:'+token,uid=3)
+        self.assertFalse(self.g.unban_jobs)
+        self.cb('ui:confirm:'+token)
+        self.assertEqual(len(self.g.unban_jobs[self.cid]['records']),35)
+        with patch('guardian.time.sleep'):
+            while self.g.unban_jobs:self.g.step_unban_all(self.cid)
+        self.assertEqual(len(self.calls('unbanChatMember')),35)
+        self.assertTrue(all(x.kwargs['only_if_banned'] for x in self.calls('unbanChatMember')))
+        self.assertFalse(self.s.recorded_bans(self.cid))
+    def test_scope_current_member_and_other_channel(self):
+        from unittest.mock import patch
+        self.seed(2)
+        other=-10055555
+        self.s.register(other,1,'Other')
+        self.s.record_departure(other,100,self.now)
+        self.s.departure_state(other,100,'banned')
+        old=self.a.call.side_effect
+        self.a.call.side_effect=lambda method,**kw: {'status':'member'} if method=='getChatMember' and kw.get('user_id')==101 else old(method,**kw)
+        self.assertTrue(self.g.start_unban_all(self.cid,1,self.s.recorded_bans(self.cid)))
+        with patch('guardian.time.sleep'):
+            self.g.step_unban_all(self.cid)
+        calls=self.calls('unbanChatMember')
+        self.assertEqual(len(calls),1)
+        self.assertEqual(calls[0].kwargs['user_id'],100)
+        self.assertEqual(calls[0].kwargs['chat_id'],self.cid)
+        self.assertEqual(self.s.departure(other,100)[1],'banned')
+    def test_permission_recheck(self):
+        self.seed(2)
+        self.assertTrue(self.g.start_unban_all(self.cid,1,self.s.recorded_bans(self.cid)))
+        self.restrict=False
+        self.g.step_unban_all(self.cid)
+        self.assertFalse(self.calls('unbanChatMember'))
+        self.assertFalse(self.g.unban_jobs)
+        self.assertEqual(len(self.s.recorded_bans(self.cid)),2)
+    def test_cancel_bulk_job(self):
+        self.seed(2)
+        self.assertTrue(self.g.start_unban_all(self.cid,1,self.s.recorded_bans(self.cid)))
+        self.cb(f'ui:unbanstop:{self.cid}')
+        self.assertFalse(self.g.unban_jobs)
+        self.assertFalse(self.calls('unbanChatMember'))
