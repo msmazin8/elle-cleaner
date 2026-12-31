@@ -383,3 +383,47 @@ class LiveBanListTests(DashboardTests):
         self.cb(f'ui:unbanall:{self.cid}')
         self.assertEqual(self.g.ui.confirmations[1][3],((801,0,'live'),))
         self.assertTrue(any('3' in x.args[1] and '1' in x.args[1] for x in self.a.send.call_args_list))
+
+
+class NativeUnbanTests(DashboardTests):
+    def test_native_unban_checks_current_rights_and_keeps_active_members(self):
+        import asyncio
+        from datetime import datetime,timezone
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,Mock,patch
+        from telethon import types,functions
+        now=datetime.now(timezone.utc)
+        peer=types.InputPeerChannel(1234567,123)
+        users={801:types.InputPeerUser(801,456),802:types.InputPeerUser(802,789)}
+        banned=types.ChannelParticipantBanned(peer=types.PeerUser(801),kicked_by=1,date=now,banned_rights=types.ChatBannedRights(until_date=None,view_messages=True),left=True)
+        member=types.ChannelParticipant(user_id=802,date=now)
+        client=AsyncMock()
+        client.get_me.return_value=SimpleNamespace(bot=True,id=self.g.bot_id)
+        async def request(req):
+            if isinstance(req,functions.channels.GetParticipantRequest):
+                return SimpleNamespace(participant=banned if req.participant.user_id==801 else member)
+            if isinstance(req,functions.channels.EditBannedRequest):
+                return True
+            raise AssertionError(type(req).__name__)
+        client.side_effect=request
+        job={'uid':1,'records':((801,0,'live'),(802,0,'live')),'index':0,'ok':0,'skip':0,'failed':0,'peers':users,'channel_peer':peer,'retry_at':0}
+        with patch('telethon.TelegramClient',return_value=client),patch.dict('os.environ',{'API_ID':'123','API_HASH':'test','GUARDIAN_BOT_TOKEN':'test'}),patch('guardian.asyncio.sleep',new=AsyncMock()):
+            asyncio.run(self.g.mt_unban_batch(self.cid,job,5))
+        edits=[x.args[0] for x in client.call_args_list if isinstance(x.args[0],functions.channels.EditBannedRequest)]
+        self.assertEqual(len(edits),1)
+        self.assertEqual(edits[0].participant.user_id,801)
+        self.assertFalse(edits[0].banned_rights.view_messages)
+        self.assertEqual((job['ok'],job['skip'],job['failed']),(1,1,0))
+    def test_native_floodwait_preserves_index(self):
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock,patch
+        from telethon import types,errors
+        client=AsyncMock()
+        client.get_me.return_value=SimpleNamespace(bot=True,id=self.g.bot_id)
+        client.side_effect=errors.FloodWaitError(request=None,capture=10)
+        job={'uid':1,'records':((801,0,'live'),),'index':0,'ok':0,'skip':0,'failed':0,'peers':{801:types.InputPeerUser(801,0)},'channel_peer':types.InputPeerChannel(1234567,0),'retry_at':0}
+        with patch('telethon.TelegramClient',return_value=client),patch.dict('os.environ',{'API_ID':'123','API_HASH':'test','GUARDIAN_BOT_TOKEN':'test'}):
+            asyncio.run(self.g.mt_unban_batch(self.cid,job,5))
+        self.assertEqual(job['index'],0)
+        self.assertGreater(job['retry_at'],0)
