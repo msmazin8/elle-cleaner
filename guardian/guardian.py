@@ -48,7 +48,9 @@ class BucketStorage:
             tmp.unlink(missing_ok=True)
 
 class APIError(Exception):
-    pass
+    def __init__(self,message,retry_after=0):
+        super().__init__(message)
+        self.retry_after=retry_after
 
 class API:
     def __init__(self,token):
@@ -58,7 +60,11 @@ class API:
         try:
             with urllib.request.urlopen(req,timeout=45) as r: result=json.load(r)
         except urllib.error.HTTPError as e:
-            raise APIError('Telegram HTTP '+str(e.code)) from None
+            delay=0
+            if e.code==429:
+                try:delay=int(json.load(e).get('parameters',{}).get('retry_after',60))
+                except (ValueError,TypeError,OSError):delay=60
+            raise APIError('Telegram HTTP '+str(e.code),delay) from None
         except (urllib.error.URLError,TimeoutError,OSError):
             raise APIError('Telegram network unavailable') from None
         if not result.get('ok'): raise APIError('Telegram rejected request')
@@ -304,7 +310,7 @@ class Guardian:
     def start_unban_all(self,cid,uid,records):
         if cid in self.unban_jobs or not self.authorized(cid,uid) or not self.can_ban(cid): return False
         if self.store.kind(cid)=='group' or not records: return False
-        self.unban_jobs[cid]={'uid':uid,'records':tuple(records),'index':0,'ok':0,'skip':0,'failed':0,'peers':dict(self.live_peers.get(cid,{})),'channel_peer':self.live_channels.get(cid),'retry_at':0}
+        self.unban_jobs[cid]={'uid':uid,'records':tuple(records),'index':0,'ok':0,'skip':0,'failed':0,'peers':dict(self.live_peers.get(cid,{})),'channel_peer':self.live_channels.get(cid),'retry_at':0,'errors':0,'total_ok':0,'round':1,'started':time.time()}
         return True
     def finish_unban_all(self,cid,reason=''):
         job=self.unban_jobs.pop(cid,None)
@@ -338,8 +344,6 @@ class Guardian:
             peer=job['channel_peer']
             for _ in range(limit):
                 if job['index']>=len(job['records']):break
-                if not self.authorized(cid,uid) or not self.can_ban(cid):
-                    return t('توقفت العملية: الصلاحيات تغيرت.','Stopped: permissions changed.')
                 target,stamp,state=job['records'][job['index']]
                 member_peer=job['peers'].get(target)
                 if target in (uid,self.bot_id,cid) or member_peer is None:
@@ -372,7 +376,20 @@ class Guardian:
         finally:
             await client.disconnect()
         return None
-    def step_unban_all(self,cid,limit=5):
+    def operator_next_round(self,cid,job):
+        """Re-read live list after a round; continue only while making progress."""
+        uid=job['uid']
+        t=lambda ar,en:self.ui.tr(uid,ar,en)
+        ids,total=self.live_bans(cid,uid)
+        logging.info('Operator verification: round=%s removed_this_round=%s accessible_remaining=%s reported_remaining=%s',job['round'],job['ok'],len(ids),total)
+        if total==0:
+            return self.finish_unban_all(cid,t(f'✅ تم التحقق من قائمة تليجرام: المتبقي صفر. مجموع الرفع في هذه العملية: {job["total_ok"]+job["ok"]}.',f'✅ Verified Telegram list: zero remaining. Total lifted in this operation: {job["total_ok"]+job["ok"]}.'))
+        if not ids or not job['ok'] or job['round']>=100 or time.time()-job['started']>86400:
+            return self.finish_unban_all(cid,t(f'توقفت العملية دون تقدم إضافي أو عند حد التشغيل. العدد المعلن المتبقي: {total}.',f'Stopped without further progress or at execution limit. Reported remaining: {total}.'))
+        job['total_ok']+=job['ok']
+        job.update(records=tuple((target,0,'live') for target in ids),index=0,ok=0,skip=0,failed=0,peers=dict(self.live_peers.get(cid,{})),channel_peer=self.live_channels.get(cid),retry_at=time.time()+3,round=job['round']+1)
+        logging.info('Operator unban continuing: round=%s total_removed=%s queued=%s',job['round'],job['total_ok'],len(ids))
+    def step_unban_all(self,cid,limit=10):
         job=self.unban_jobs.get(cid)
         if not job:return
         uid=job['uid'];t=lambda ar,en:self.ui.tr(uid,ar,en)
@@ -383,10 +400,24 @@ class Guardian:
                     return self.finish_unban_all(cid,t('توقفت العملية: الصلاحيات غير متاحة.','Stopped: authorization unavailable.'))
                 reason=asyncio.run(asyncio.wait_for(self.mt_unban_batch(cid,job,limit),timeout=120))
                 if reason:return self.finish_unban_all(cid,reason)
-                if job['index']>=len(job['records']):return self.finish_unban_all(cid)
+                job['errors']=0
+                if job.get('operator_request'):
+                    logging.info('Operator unban progress: round=%s processed=%s removed=%s total_removed=%s queued=%s',job['round'],job['index'],job['ok'],job['total_ok']+job['ok'],len(job['records']))
+                if job['index']>=len(job['records']):
+                    if job.get('operator_request'):return self.operator_next_round(cid,job)
+                    return self.finish_unban_all(cid)
             except Exception as exc:
-                logging.warning('MTProto batch stopped: %s',type(exc).__name__)
-                return self.finish_unban_all(cid,t('توقف التنفيذ بسبب خطأ اتصال. أعد فحص القائمة.','Stopped due to connection error. Rescan the list.'))
+                # Respect server retry-after; temporary network failures never end the batch immediately.
+                msg=str(exc) if isinstance(exc,APIError) else ''
+                transient=(isinstance(exc,(TimeoutError,OSError)) or getattr(exc,'retry_after',0)>0 or 'network unavailable' in msg or 'HTTP 429' in msg or re.search(r'HTTP 5\d\d',msg) or 'Live ban list unavailable' in msg or type(exc).__name__ in ('ServerError','TimedOutError','FloodWaitError','ConnectionError'))
+                if transient and job.get('errors',0)<12 and time.time()-job.get('started',time.time())<86400:
+                    job['errors']=job.get('errors',0)+1
+                    delay=max(30,min(900,30*2**min(job['errors']-1,5)),getattr(exc,'retry_after',0),getattr(exc,'seconds',0))+2
+                    job['retry_at']=time.time()+delay
+                    logging.info('Unban temporary failure: %s %s; retry in %s seconds; processed=%s',type(exc).__name__,msg,delay,job['index'])
+                    return
+                logging.warning('MTProto batch stopped: %s %s',type(exc).__name__,msg)
+                return self.finish_unban_all(cid,t('توقف التنفيذ بسبب خطأ أو صلاحيات. أعد فحص القائمة.','Stopped due to error or permissions. Rescan the list.'))
             return
         try:
             if not self.authorized(cid,uid) or not self.can_ban(cid):
@@ -708,7 +739,7 @@ def main():
         logging.info('Required channel verification ready=%s',status in ('administrator','creator'))
     except APIError:
         logging.warning('Required channel verification ready=False')
-    logging.info('Elle Guardian V1.8 MTProto unban started: @%s',me['username'])
+    logging.info('Elle Guardian V1.9 resilient unban started: @%s',me['username'])
     # A deliberately scoped, one-time infrastructure operator request.
     # Claim durably before any Telegram mutation; never replay on restart.
     request=os.getenv('ONE_SHOT_UNBAN_REQUEST','')
