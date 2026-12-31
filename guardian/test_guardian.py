@@ -306,6 +306,8 @@ class BulkUnbanTests(DashboardTests):
     def test_all_records_one_confirmation(self):
         from unittest.mock import patch
         self.seed()
+        from unittest.mock import Mock
+        self.g.live_bans=Mock(side_effect=[(tuple(range(100,135)),35),((),0)])
         self.cb(f'ui:bans:{self.cid}')
         self.assertTrue(any(b.get('callback_data')==f'ui:unbanall:{self.cid}' for row in self.a.send.call_args.kwargs['reply_markup']['inline_keyboard'] for b in row))
         self.cb(f'ui:unbanall:{self.cid}')
@@ -351,3 +353,33 @@ class BulkUnbanTests(DashboardTests):
         self.cb(f'ui:unbanstop:{self.cid}')
         self.assertFalse(self.g.unban_jobs)
         self.assertFalse(self.calls('unbanChatMember'))
+
+
+class LiveBanListTests(DashboardTests):
+    def test_unban_external_cases_without_local_records(self):
+        from unittest.mock import Mock,patch
+        self.target_status='kicked'
+        self.g.live_bans=Mock(side_effect=[((801,802,803),3),((),0)])
+        self.cb(f'ui:unbanall:{self.cid}')
+        self.assertFalse(self.calls('unbanChatMember'))
+        token=self.g.ui.confirmations[1][0]
+        self.cb('ui:confirm:'+token)
+        self.assertEqual(len(self.g.unban_jobs[self.cid]['records']),3)
+        with patch('guardian.time.sleep'):
+            self.g.step_unban_all(self.cid)
+        self.assertEqual({x.kwargs['user_id'] for x in self.calls('unbanChatMember')},{801,802,803})
+        self.assertTrue(all(x.kwargs['only_if_banned'] for x in self.calls('unbanChatMember')))
+        self.assertEqual(self.g.live_bans.call_count,2)
+    def test_discovery_failure_does_not_fall_back_to_records(self):
+        from unittest.mock import Mock
+        from guardian import APIError
+        self.g.live_bans=Mock(side_effect=APIError('unavailable'))
+        self.cb(f'ui:unbanall:{self.cid}')
+        self.assertNotIn(1,self.g.ui.confirmations)
+        self.assertFalse(self.calls('unbanChatMember'))
+    def test_partial_live_list(self):
+        from unittest.mock import Mock
+        self.g.live_bans=Mock(return_value=((801,),3))
+        self.cb(f'ui:unbanall:{self.cid}')
+        self.assertEqual(self.g.ui.confirmations[1][3],((801,0,'live'),))
+        self.assertTrue(any('3' in x.args[1] and '1' in x.args[1] for x in self.a.send.call_args_list))
